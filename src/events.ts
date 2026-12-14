@@ -141,8 +141,13 @@ export function eventOf(postId: string, viewer: Viewer | null, visibility: Visib
     betting: row.betting === 1,
     organizers,
     rsvp,
+    // Auctions at auksjon.tebonsma.no that belong to the event (src/auction.ts), for members
+    auctions: viewer ? auctionsAt(postId) : [],
   }
 }
+
+const auctionsAt = (postId: string) =>
+  db.prepare('SELECT id, title FROM auction_auctions WHERE event_id = ? ORDER BY created_at').all(postId) as { id: string; title: string }[]
 
 // The caller has already checked that the viewer can see the post. Passing no answer
 // takes it back.
