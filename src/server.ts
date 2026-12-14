@@ -6,6 +6,7 @@ import { HTTPException } from 'hono/http-exception'
 import { startNewLotsCheck } from './auctionNews.ts'
 import { auctionRoutes } from './auctionRoutes.ts'
 import { requireCaller, type Env } from './auth.ts'
+import { tippsRoutes } from './tippsRoutes.ts'
 import { betRoutes } from './betRoutes.ts'
 import { removeUnplayedMarkets } from './bets.ts'
 import { startBots } from './bots/index.ts'
@@ -158,6 +159,7 @@ app.route('/', vedtekterRoutes)
 app.route('/', vedtektsforslagRoutes)
 app.route('/', vedtektsvoteringRoutes)
 app.route('/', auctionRoutes)
+app.route('/', tippsRoutes)
 
 app.onError((err, c) => {
   if (err instanceof HTTPException) return c.json({ error: err.message }, err.status)
