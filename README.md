@@ -422,7 +422,7 @@ patched by hand, and the LDAP password login stays, so phone mail apps keep work
 
 ### Push notifications
 
-The sites (tebonsma.no, TebBet and the two papers) can be installed on a phone or computer (as a PWA) and turn on push notifications
+The sites (tebonsma.no, TebBet, the two papers and the auction) can be installed on a phone or computer (as a PWA) and turn on push notifications
 per browser. The site subscribes through the browser's push service and hands the subscription
 in here; the API then pushes, end-to-end encrypted (Web Push with VAPID), through Google,
 Apple, Mozilla or Microsoft. Tapping a notification opens `url` on the site that subscribed.
@@ -430,7 +430,7 @@ Apple, Mozilla or Microsoft. Tapping a notification opens `url` on the site that
 | Method | Path | What |
 |---|---|---|
 | GET | `/push/key` | The API's public VAPID key, which the browser subscribes with. `null` while push is off. No login needed |
-| POST | `/push/subscriptions` | Turn notifications on for this browser: `{ site: 'teb' \| 'tebbet' \| 'times' \| 'tidsskrift', subscription }`, where `subscription` is the browser's `PushSubscription` as JSON. A browser already handed in moves to the member asking |
+| POST | `/push/subscriptions` | Turn notifications on for this browser: `{ site: 'teb' \| 'tebbet' \| 'times' \| 'tidsskrift' \| 'auksjon', subscription }`, where `subscription` is the browser's `PushSubscription` as JSON. A browser already handed in moves to the member asking |
 | DELETE | `/push/subscriptions` | Turn them off: `{ endpoint }` |
 
 What is pushed, after the change is saved:
@@ -441,6 +441,9 @@ What is pushed, after the change is saved:
 | `teb` | A new event, or an organizer's announcement | Every member with notifications on, but the one who made it |
 | `tebbet` | A slip is decided: won, lost or voided | The member who played it. Not for a roulette miss as the slip is placed, which the member sees at once |
 | `tebbet` | Once an hour, if markets have opened since the last look and are still open: one push per member about them all | Every member with notifications on, leaving out markets they are kept out of or made themselves |
+| `auksjon` | The first lot in a window starts | Every member with notifications on, but the kjøpsmann |
+| `auksjon` | A lot is sold, or the winner of a velg lot picks who does it | The winner, and the one who must do it |
+| `auksjon` | A sold lot is marked done or not done | The winner, the one who did it or should have, and whoever was fined |
 | `times`, `tidsskrift` | Every five minutes, if articles have come out in the paper since the last look: one push per member about them all. An article set for later is news when its time comes; one backdated to before the last look never is | Every member with notifications on for that paper, leaving out articles they wrote or published themselves |
 
 Only addresses at the push services above are accepted, never one inside the network, since
@@ -508,6 +511,60 @@ the count before that. Afterwards the vedtekter repo fetches what was adopted an
 | POST | `/vedtekter/voteringer/:id/gjenvalg` | After a tie (protocol group): `{ keep: [i, …] }`, the options to vote on again |
 | GET | `/vedtekter/arsmote/vedtatt` | What the årsmøte going on or the last one adopted, for the vedtekter repo (with `VEDTEKTER_PUBLISH_KEY`) or the protocol group: `{ arsmote, vedtatt, forslag: [{ number, title, changes }] }` in the order adopted |
 
+### The auction
+
+The auction at auksjon.tebonsma.no (the `auksjonen-teb` repo) runs live at the julebord, paid in
+TebBet's TEB coins. An auction has windows, each an innsalg or an utkjøp, and the windows have
+lots. In an innsalg, members underbid each other to do a challenge, and the house pays the
+lowest bid once it is done. In an utkjøp, members outbid each other to make someone do
+something, or for a reward, and the coins go to the house. Bids are shouted in the room; the
+kjøpsmann (`AUCTION_GROUP`, and the admins) logs each one here and closes the lot as sold or
+unsold. One lot is open at a time in an auction.
+
+- Each lot has a step: an innsalg bid must be at least a step under the best one, down to 0,
+  and the first at most the start price. An utkjøp bid must be at least a step over the best
+  one, and no more than the bidder has. An utkjøp may have a minstepris that only the kjøpsmann
+  sees; members see whether it is reached, and the kjøpsmann can sell under it anyway.
+- When an utkjøp is sold, its price leaves the winner's account at once (`auction-hold`), so it
+  can't be played away while the challenge waits. An innsalg pays nothing until it is done.
+- The kjøpsmann marks a sold lot done or not done. Done: an innsalg pays its price
+  (`auction-payout`). Not done: an utkjøp gives back what the kjøpsmann says (`auction-refund`),
+  and either may fine someone (`auction-fine`), even below zero. An admin can undo the mark with
+  correction rows (`auction-correction`). These rows are in the account statement in every app,
+  with the lot, and don't count toward Spillepause.
+- A bid logged by mistake can be removed while the lot is open, and a sold lot that isn't
+  marked yet can be opened again, which gives the reservation back.
+- Members see a lot from its publish time. Pictures are JPEG, made smaller by the site, and
+  anyone with their random address can fetch them.
+
+Everything needs a member's login, except the pictures.
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/auksjon` | Every auction with its windows and the lots the caller can see, the caller's balance, and whether they run the auction |
+| GET | `/auksjon/lots/:id` | A lot with its pictures and bids, newest first, with names |
+| GET | `/auksjon/auctions/:id/live` | What the live pages poll: the open lot, the last one that closed, the next ones up, and how it has gone so far (sold, done, coins, who earned and spent the most, what is sold but not done) |
+| GET | `/auksjon/live` | The same for the auction with a lot open, or else the one that changed last, for the big screen at one fixed address. `null` before there are any auctions |
+| GET | `/auksjon/me` | The caller's lots: won, to do, and fined |
+| GET | `/auksjon-bilder/:id` | A lot's picture. No login needed |
+| GET | `/auksjon/members` | The members with their balances, to log bids for (kjøpsmann) |
+| GET | `/auksjon/events` | Events from two months back, to link an auction to (kjøpsmann) |
+| POST, PATCH, DELETE | `/auksjon/auctions`, `/auksjon/auctions/:id` | Make, change or delete an auction: `{ title, description, eventId }` (kjøpsmann) |
+| POST | `/auksjon/auctions/:id/windows` | A window: `{ kind: 'innsalg' \| 'utkjop', title, startsAt }` (kjøpsmann) |
+| PATCH, DELETE | `/auksjon/windows/:id` | Change or delete one (kjøpsmann) |
+| PUT | `/auksjon/auctions/:id/order`, `/auksjon/windows/:id/order` | The order of the windows, or of a window's lots: `{ ids }` (kjøpsmann) |
+| POST | `/auksjon/windows/:id/lots` | A lot: `{ kind: 'innsalg' \| 'navngitt' \| 'velg' \| 'premie', title, description, startPrice, minPrice, step, target, deadline, publishAt, excluded }`. Members by their public id (kjøpsmann) |
+| PATCH, DELETE | `/auksjon/lots/:id` | Change or delete one. Once started, only the description and deadline can change, and one that has moved coins can't be deleted (kjøpsmann) |
+| POST | `/auksjon-bilder/lots/:id` | Add a picture: `{ image }`, JPEG as base64, up to 10 (kjøpsmann) |
+| DELETE, PUT | `/auksjon/lots/:id/images/:imageId`, `/auksjon/lots/:id/images/order` | Remove a picture, or order them (kjøpsmann) |
+| POST | `/auksjon/lots/:id/start` | Open a lot, or run an unsold one again without its old bids (kjøpsmann) |
+| POST | `/auksjon/lots/:id/bids` | Log a bid: `{ member, amount }` (kjøpsmann) |
+| DELETE | `/auksjon/bids/:id` | Remove a bid logged by mistake (kjøpsmann) |
+| POST | `/auksjon/lots/:id/sell`, `/unsold`, `/reopen` | Sell to the best bid (`{ target }` for who does a velg lot, optional), close unsold, or open a sold lot again (kjøpsmann) |
+| PUT | `/auksjon/lots/:id/target` | Who does a sold velg lot: `{ target }` (kjøpsmann) |
+| POST | `/auksjon/lots/:id/settle` | `{ outcome: 'done' \| 'failed', refund, fine, fined, note }` (kjøpsmann) |
+| POST | `/auksjon/lots/:id/reverse` | Undo the mark (admins) |
+
 ## Requirements
 
 - Node.js 22.18 or newer, which runs the TypeScript sources directly (no build step), or Docker.
@@ -537,6 +594,7 @@ the count before that. Afterwards the vedtekter repo fetches what was adopted an
 | `CLAUDE_MONTHLY_USD` | `20` | What the bot may spend with Claude in a calendar month, by its own count |
 | `CLAUDE_MIN_OPEN_SECONDS` | `3600` | How long a market Claude makes must stay open at least. Shorter lets you try it out |
 | `PROTOCOL_GROUP` | `protokollforer` | Group whose members run the proposals to change the vedtekter and the årsmøte, like the admins. Read from LLDAP every 15 seconds, so a change there counts during the årsmøte without logging in again |
+| `AUCTION_GROUP` | `kjopsmann` | Group whose members run the auction, like the admins. Read from LLDAP every 15 seconds |
 | `VEDTEKTER_PUBLISH_KEY` | none (`mock` in `npm run dev:mock`) | The key the vedtekter repo publishes its builds with, a long random string kept as a secret there too. Without it publishing is off |
 | `MAIL_IMAP_HOST`, `MAIL_IMAP_PORT` | `mail.tebonsma.no`, `993` | Where mail is read (TLS from the start) |
 | `MAIL_SMTP_HOST`, `MAIL_SMTP_PORT` | `mail.tebonsma.no`, `465` | Where mail is sent |
@@ -617,6 +675,7 @@ The mock's login page has no passwords. You pick who to log in as:
 | `dev` | `medlemmer` | An ordinary member |
 | `kari`, `ola` | `medlemmer` | More members, for TebBet and keeping members out of markets |
 | `admin` | `lldap_admin` | What admins see |
+| `kare` | `medlemmer`, `kjopsmann` | Running the auction |
 
 Profile edits, scores and the feed are reset when the server restarts, which also happens
 when you save a file. The same goes for mail: both users start with a few mails, including a
@@ -636,7 +695,8 @@ as well, and for TebBet in the tebbet repo (it runs on port 5174; both ports are
 a few bets: one coming up next week (with an over/under market Dev Bruker is kept out of and
 a multi market), one
 in two days, and one that is over, with a decided market and one waiting for its result. There
-is also a market in the group "Andre spill". To call the API directly, the access token is `mock-access.<username>`:
+is also a market in the group "Andre spill", and a julebord auction with a lot under the
+hammer, lots sold, done and unsold, and an utkjøp waiting to start. To call the API directly, the access token is `mock-access.<username>`:
 
 ```bash
 curl -H "Authorization: Bearer mock-access.dev" http://localhost:8787/me

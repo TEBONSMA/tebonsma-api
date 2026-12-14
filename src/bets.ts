@@ -107,17 +107,34 @@ const SELECTION_COLUMNS = `
 // (period). stake: a slip played. payout, refund and correction: what a slip has paid back,
 // kept equal to what it should pay as markets are decided or reopened. casino-stake and
 // casino-payout: what a game of luck (src/flaks.ts) took and paid, with the game and what
-// happened in it.
+// happened in it. auction-*: what the auction at auksjon.tebonsma.no (src/auction.ts) reserved,
+// gave back, paid, fined and corrected, with the lot (lot_id).
+const LEDGER_KINDS = [
+  'start',
+  'allowance',
+  'stake',
+  'payout',
+  'refund',
+  'correction',
+  'casino-stake',
+  'casino-payout',
+  'auction-hold',
+  'auction-refund',
+  'auction-payout',
+  'auction-fine',
+  'auction-correction',
+]
 const LEDGER_COLUMNS = `
     id         TEXT PRIMARY KEY,
     username   TEXT NOT NULL,
     amount     INTEGER NOT NULL,
-    kind       TEXT NOT NULL CHECK (kind IN ('start', 'allowance', 'stake', 'payout', 'refund', 'correction', 'casino-stake', 'casino-payout')),
+    kind       TEXT NOT NULL CHECK (kind IN (${LEDGER_KINDS.map(kind => `'${kind}'`).join(', ')})),
     slip_id    TEXT,
     period     TEXT,
     game       TEXT,
     detail     TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    lot_id     TEXT
 `
 const LEDGER_INDEXES = `
   CREATE INDEX IF NOT EXISTS bet_ledger_member ON bet_ledger (username, created_at);
@@ -267,6 +284,9 @@ if (!tableSql('bet_markets').includes("'multi'")) {
 if (tableSql('bet_selections').includes('PRIMARY KEY')) rebuild('bet_selections', SELECTION_COLUMNS, SELECTION_INDEXES)
 // And the games of luck, with their own kinds of rows in the ledger
 if (!tableSql('bet_ledger').includes('casino-stake')) rebuild('bet_ledger', LEDGER_COLUMNS, LEDGER_INDEXES)
+// And the auction, with its kinds of rows and the lot each one is about
+if (!tableSql('bet_ledger').includes('auction-hold')) rebuild('bet_ledger', LEDGER_COLUMNS, LEDGER_INDEXES)
+db.exec('CREATE INDEX IF NOT EXISTS bet_ledger_lot ON bet_ledger (lot_id)')
 
 // Which outcomes came true used to be only the market's winner_id
 const outcomeColumns = db.prepare('PRAGMA table_info(bet_outcomes)').all() as { name: string }[]
@@ -1712,7 +1732,7 @@ export const listSlips = (viewer: Viewer, settled: boolean) => slipsOf(viewer.us
 export function listLedger(viewer: Viewer) {
   const rows = db
     .prepare(
-      `SELECT id, amount, kind, slip_id, period, game, detail, created_at FROM bet_ledger WHERE username = ?
+      `SELECT id, amount, kind, slip_id, period, game, detail, created_at, lot_id FROM bet_ledger WHERE username = ?
        ORDER BY created_at DESC, rowid DESC LIMIT ?`,
     )
     .all(viewer.username, LEDGER_SHOWN) as {
@@ -1724,10 +1744,22 @@ export function listLedger(viewer: Viewer) {
     game: string | null
     detail: string | null
     created_at: string
+    lot_id: string | null
   }[]
   const slipIds = [...new Set(rows.flatMap(row => (row.slip_id ? [row.slip_id] : [])))]
   const legs = legsOf(slipIds)
   const spins = rouletteLegsOf(slipIds)
+  // The auction's lots (src/auction.ts), for rows about one
+  const lotIds = [...new Set(rows.flatMap(row => (row.lot_id ? [row.lot_id] : [])))]
+  const lots = new Map(
+    lotIds.length === 0
+      ? []
+      : (
+          db
+            .prepare(`SELECT id, number, title, kind, status FROM auction_lots WHERE id IN (${lotIds.map(() => '?').join(', ')})`)
+            .all(...lotIds) as { id: string; number: number; title: string; kind: string; status: string }[]
+        ).map(lot => [lot.id, lot]),
+  )
 
   let balance = balanceOf(viewer.username)
   return rows.map(row => {
@@ -1751,6 +1783,18 @@ export function listLedger(viewer: Viewer) {
         : null,
       // A game of luck instead of a slip
       casino: row.game ? { game: row.game, detail: row.detail } : null,
+      // Or a lot in the auction at auksjon.tebonsma.no; reopened is a reservation given back
+      // because the kjøpsmann opened the lot again
+      auction: row.lot_id
+        ? {
+            lotId: row.lot_id,
+            number: lots.get(row.lot_id)?.number ?? null,
+            title: lots.get(row.lot_id)?.title ?? null,
+            kind: lots.get(row.lot_id)?.kind ?? null,
+            status: lots.get(row.lot_id)?.status ?? null,
+            reopened: row.detail === 'reopened',
+          }
+        : null,
     }
     balance -= row.amount
     return entry

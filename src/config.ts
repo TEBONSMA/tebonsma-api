@@ -81,6 +81,10 @@ export const config = {
     tidsskriftGroup: process.env.TIDSSKRIFT_GROUP ?? 'tidsskrift_redaksjon',
   },
   claude: claudeConfig(),
+  auction: {
+    // Members of this group run the auction at auksjon.tebonsma.no, like the admins
+    group: process.env.AUCTION_GROUP ?? 'kjopsmann',
+  },
   vedtekter: {
     // The vedtekter repo publishes its builds with this key; without it publishing is off
     publishKey: process.env.VEDTEKTER_PUBLISH_KEY || null,

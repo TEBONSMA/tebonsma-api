@@ -1723,3 +1723,263 @@ describe('TebBet for members only', () => {
     assert.ok(!board.some((row: any) => row.member.name === 'Tebonsma Hovedstyre'))
   })
 })
+
+describe('the auction', () => {
+  const balance = async (user: string) => (await call('GET', '/bet/me', user)).data.balance as number
+  const subscription = (name: string) => ({
+    endpoint: `https://fcm.googleapis.com/fcm/send/${name}`,
+    keys: { p256dh: 'B' + 'x'.repeat(86), auth: 'a'.repeat(22) },
+  })
+  const pushedTo = (name: string) => pushes.filter(push => push.endpoint.endsWith(`/${name}`))
+  // The members' public ids, as the kjøpsmann's page has them
+  let ids: Record<string, string> = {}
+  let auctionId = ''
+  let innsalgId = ''
+  let utkjopId = ''
+
+  it('is for members, and run by the kjøpsmann', async () => {
+    assert.equal((await call('GET', '/auksjon', 'styret')).status, 403)
+    assert.equal((await call('GET', '/auksjon', 'dev')).status, 200)
+    assert.equal((await call('GET', '/auksjon', 'dev')).data.canManage, false)
+    assert.equal((await call('GET', '/auksjon', 'kare')).data.canManage, true)
+    assert.equal((await call('POST', '/auksjon/auctions', 'dev', { title: 'Julebord' })).status, 403)
+    assert.equal((await call('GET', '/auksjon/members', 'dev')).status, 403)
+
+    const made = await call('POST', '/auksjon/auctions', 'kare', { title: 'Julebord 2026', description: 'Innsalg og utkjøp' })
+    assert.equal(made.status, 201, JSON.stringify(made.data))
+    auctionId = made.data.id
+    const members = await call('GET', '/auksjon/members', 'kare')
+    ids = Object.fromEntries(
+      members.data.map((m: any) => [{ 'Dev Bruker': 'dev', 'Kari Nordmann': 'kari', 'Ola Nordmann': 'ola' }[m.name as string] ?? m.name, m.id]),
+    )
+    assert.ok(ids.dev && ids.kari && ids.ola)
+    assert.ok(!members.data.some((m: any) => m.name === 'Tebonsma Hovedstyre'), 'only members')
+
+    for (const user of ['dev', 'kari', 'ola']) {
+      await call('POST', '/push/subscriptions', user, { site: 'auksjon', subscription: subscription(`${user}-auksjon`) })
+    }
+  })
+
+  it('runs an innsalg: the lowest bid wins, and the house pays once it is done', async () => {
+    const window = await call('POST', `/auksjon/auctions/${auctionId}/windows`, 'kare', { kind: 'innsalg', title: 'Innsalg', startsAt: null })
+    assert.equal(window.status, 201, JSON.stringify(window.data))
+    const lot = await call('POST', `/auksjon/windows/${window.data.id}/lots`, 'kare', {
+      title: 'Synge Nordlys på bordet',
+      startPrice: 100,
+      step: 10,
+      publishAt: null,
+    })
+    assert.equal(lot.status, 201, JSON.stringify(lot.data))
+    innsalgId = lot.data.id
+    assert.equal(lot.data.kind, 'innsalg')
+
+    const lotsFor = async (user: string) => (await call('GET', '/auksjon', user)).data.auctions.find((a: any) => a.id === auctionId).windows[0].lots
+    assert.equal((await lotsFor('dev')).length, 0, 'a draft is hidden from members')
+    assert.equal((await lotsFor('kare')).length, 1)
+    assert.equal((await call('GET', `/auksjon/lots/${innsalgId}`, 'dev')).status, 404)
+
+    const bid = (member: string, amount: number) => call('POST', `/auksjon/lots/${innsalgId}/bids`, 'kare', { member: ids[member], amount })
+    assert.equal((await bid('kari', 100)).status, 409, 'not before it has started')
+    const started = await call('POST', `/auksjon/lots/${innsalgId}/start`, 'kare')
+    assert.equal(started.data.status, 'open')
+    assert.equal((await lotsFor('dev')).length, 1, 'starting it publishes it')
+    const pushed = await until(async () => pushedTo('dev-auksjon'), list => list.length > 0, 5)
+    assert.equal(pushed[0].title, 'Innsalget er i gang')
+
+    assert.equal((await bid('kari', 120)).status, 400, 'not above the max')
+    assert.equal((await bid('kari', 100)).status, 201)
+    const tooHigh = await bid('ola', 95)
+    assert.equal(tooHigh.status, 400)
+    assert.equal(tooHigh.data.error, 'Budet må være 90 ₮ eller lavere')
+    assert.equal((await bid('ola', 90)).status, 201)
+    const zero = await bid('kari', 0)
+    assert.equal(zero.status, 201)
+    assert.equal((await bid('dev', 0)).data.error, 'Ingen kan by lavere enn 0 ₮')
+    assert.equal((await call('POST', `/auksjon/lots/${innsalgId}/bids`, 'dev', { member: ids.dev, amount: 0 })).status, 403)
+
+    // Kari's 0 was logged by mistake
+    const removed = await call('DELETE', `/auksjon/bids/${zero.data.history[0].id}`, 'kare')
+    assert.equal(removed.data.best.amount, 90)
+    assert.equal(removed.data.best.member.name, 'Ola Nordmann')
+    assert.deepEqual(
+      removed.data.history.map((b: any) => [b.member.name, b.amount]),
+      [['Ola Nordmann', 90], ['Kari Nordmann', 100]],
+      'newest first, with names',
+    )
+
+    const before = await balance('ola')
+    const sold = await call('POST', `/auksjon/lots/${innsalgId}/sell`, 'kare', {})
+    assert.equal(sold.data.status, 'sold')
+    assert.equal(sold.data.winner.name, 'Ola Nordmann')
+    assert.equal(sold.data.price, 90)
+    assert.equal(await balance('ola'), before, 'nothing paid before it is done')
+    const won = await until(async () => pushedTo('ola-auksjon'), list => list.some(p => p.title === 'Du vant innsalget'), 5)
+    assert.ok(won.some(p => p.title === 'Du vant innsalget'))
+    const mine = await call('GET', '/auksjon/me', 'ola')
+    assert.deepEqual(mine.data.lots.map((l: any) => l.id), [innsalgId])
+
+    // Not done, with a fine. An admin undoes that, and then it is done after all.
+    const failed = await call('POST', `/auksjon/lots/${innsalgId}/settle`, 'kare', { outcome: 'failed', fine: 20 })
+    assert.equal(failed.data.status, 'failed')
+    assert.equal(failed.data.fined.name, 'Ola Nordmann')
+    assert.equal(await balance('ola'), before - 20)
+    assert.equal((await call('POST', `/auksjon/lots/${innsalgId}/reverse`, 'kare')).status, 403, 'only admins')
+    const reversed = await call('POST', `/auksjon/lots/${innsalgId}/reverse`, 'admin')
+    assert.equal(reversed.data.status, 'sold')
+    assert.equal(await balance('ola'), before)
+    const done = await call('POST', `/auksjon/lots/${innsalgId}/settle`, 'kare', { outcome: 'done' })
+    assert.equal(done.data.status, 'done')
+    assert.equal(await balance('ola'), before + 90)
+
+    const ledger = (await call('GET', '/bet/ledger', 'ola')).data
+    const rows = ledger.filter((row: any) => row.auction?.lotId === innsalgId).map((row: any) => [row.kind, row.amount])
+    assert.deepEqual(rows, [['auction-payout', 90], ['auction-correction', 20], ['auction-fine', -20]])
+    assert.equal(ledger[0].auction.title, 'Synge Nordlys på bordet')
+    assert.equal((await call('DELETE', `/auksjon/lots/${innsalgId}`, 'kare')).status, 409, 'coins have moved for it')
+  })
+
+  it('runs an utkjøp: the highest bid wins, reserved at once, with a hidden minstepris', async () => {
+    const window = await call('POST', `/auksjon/auctions/${auctionId}/windows`, 'kare', { kind: 'utkjop', title: 'Utkjøp', startsAt: null })
+    assert.equal(
+      (await call('POST', `/auksjon/windows/${window.data.id}/lots`, 'kare', { kind: 'innsalg', title: 'Feil', startPrice: 10 })).status,
+      400,
+    )
+    const lot = await call('POST', `/auksjon/windows/${window.data.id}/lots`, 'kare', {
+      kind: 'navngitt',
+      title: 'Ola synger',
+      target: ids.ola,
+      minPrice: 500,
+      step: 10,
+      publishAt: new Date(Date.now() - 1000).toISOString(),
+    })
+    assert.equal(lot.status, 201, JSON.stringify(lot.data))
+    utkjopId = lot.data.id
+    assert.equal(lot.data.minPrice, 500, 'the kjøpsmann sees the minstepris')
+    const seen = await call('GET', `/auksjon/lots/${utkjopId}`, 'dev')
+    assert.equal(seen.data.minPrice, undefined, 'members do not')
+    assert.equal(seen.data.hasMinPrice, true)
+    assert.equal(seen.data.minReached, false)
+    assert.equal(seen.data.target.name, 'Ola Nordmann')
+
+    // One lot at a time
+    const other = await call('POST', `/auksjon/windows/${window.data.id}/lots`, 'kare', { kind: 'premie', title: 'Første pick på desserten' })
+    assert.equal((await call('POST', `/auksjon/lots/${utkjopId}/start`, 'kare')).status, 200)
+    assert.equal((await call('POST', `/auksjon/lots/${other.data.id}/start`, 'kare')).status, 409)
+    assert.equal((await call('PATCH', `/auksjon/lots/${utkjopId}`, 'kare', { title: 'Nytt navn' })).status, 409, 'locked once started')
+    assert.equal((await call('PATCH', `/auksjon/lots/${utkjopId}`, 'kare', { description: 'Hele refrenget' })).status, 200)
+
+    const bid = (member: string, amount: number) => call('POST', `/auksjon/lots/${utkjopId}/bids`, 'kare', { member: ids[member], amount })
+    assert.equal((await bid('kari', 5)).data.error, 'Budet må være minst 10 ₮')
+    const kariHas = await balance('kari')
+    const short = await bid('kari', kariHas + 10)
+    assert.equal(short.status, 409)
+    assert.equal(short.data.error, `Kari Nordmann har bare ${kariHas} ₮`)
+    assert.equal((await bid('kari', 100)).status, 201)
+    assert.equal((await bid('dev', 105)).status, 400, 'a step higher at least')
+    const devBid = await bid('dev', 200)
+    assert.equal(devBid.data.minReached, false)
+
+    // Below the minstepris, but the kjøpsmann sells anyway
+    const devBefore = await balance('dev')
+    const sold = await call('POST', `/auksjon/lots/${utkjopId}/sell`, 'kare', {})
+    assert.equal(sold.data.status, 'sold')
+    assert.equal(await balance('dev'), devBefore - 200, 'reserved at once')
+    const told = await until(async () => pushedTo('ola-auksjon'), list => list.some(p => p.title === 'Du må gjøre noe'), 5)
+    assert.ok(told.some(p => p.body === 'Dev Bruker kjøpte «Ola synger» for 200 ₮, og det er du som skal gjøre det.'))
+
+    // Opened again: the reservation goes back and the bids stay
+    const reopened = await call('POST', `/auksjon/lots/${utkjopId}/reopen`, 'kare')
+    assert.equal(reopened.data.status, 'open')
+    assert.equal(reopened.data.best.amount, 200)
+    assert.equal(await balance('dev'), devBefore)
+    await call('POST', `/auksjon/lots/${utkjopId}/sell`, 'kare', {})
+    assert.equal(await balance('dev'), devBefore - 200)
+
+    // Ola wouldn't: Dev gets 50 back, and Ola pays a fine
+    const olaBefore = await balance('ola')
+    const failed = await call('POST', `/auksjon/lots/${utkjopId}/settle`, 'kare', { outcome: 'failed', refund: 50, fine: 30 })
+    assert.equal(failed.status, 200, JSON.stringify(failed.data))
+    assert.equal(failed.data.fined.name, 'Ola Nordmann')
+    assert.equal(await balance('dev'), devBefore - 150)
+    assert.equal(await balance('ola'), olaBefore - 30)
+    const ledger = (await call('GET', '/bet/ledger', 'dev')).data.filter((row: any) => row.auction?.lotId === utkjopId)
+    assert.deepEqual(
+      ledger.map((row: any) => [row.kind, row.amount, row.auction.reopened]),
+      [['auction-refund', 50, false], ['auction-hold', -200, false], ['auction-refund', 200, true], ['auction-hold', -200, false]],
+    )
+  })
+
+  it('lets the winner of a velg lot pick who does it, and keeps excluded members out', async () => {
+    const window = (await call('GET', '/auksjon', 'kare')).data.auctions.find((a: any) => a.id === auctionId).windows[1]
+    const lot = await call('POST', `/auksjon/windows/${window.id}/lots`, 'kare', {
+      kind: 'velg',
+      title: 'Velg hvem som chugger',
+      excluded: [ids.kari],
+      publishAt: new Date().toISOString(),
+    })
+    assert.equal(lot.status, 201, JSON.stringify(lot.data))
+    const id = lot.data.id
+    assert.deepEqual(lot.data.excluded.map((m: any) => m.name), ['Kari Nordmann'])
+    assert.equal((await call('GET', `/auksjon/lots/${id}`, 'kari')).data.excludedMe, true)
+
+    // The other lot from before is still ready; this one waits for it to be done
+    const live = await call('GET', `/auksjon/auctions/${auctionId}/live`, 'dev')
+    assert.equal(live.data.open, null)
+    assert.equal(live.data.last.id, utkjopId)
+    assert.ok(live.data.next.some((l: any) => l.id === id))
+
+    await call('POST', `/auksjon/lots/${id}/start`, 'kare')
+    const excluded = await call('POST', `/auksjon/lots/${id}/bids`, 'kare', { member: ids.kari, amount: 10 })
+    assert.equal(excluded.status, 403)
+    assert.equal(excluded.data.error, 'Kari Nordmann kan ikke by på dette objektet')
+    assert.equal((await call('POST', `/auksjon/lots/${id}/bids`, 'kare', { member: ids.ola, amount: 10 })).status, 201)
+    assert.equal((await call('GET', `/auksjon/auctions/${auctionId}/live`, 'dev')).data.open.id, id)
+    await call('POST', `/auksjon/lots/${id}/sell`, 'kare', {})
+
+    assert.equal((await call('POST', `/auksjon/lots/${id}/settle`, 'kare', { outcome: 'done' })).data.error, 'Velg hvem som gjorde det først')
+    const picked = await call('PUT', `/auksjon/lots/${id}/target`, 'kare', { target: ids.dev })
+    assert.equal(picked.data.target.name, 'Dev Bruker')
+    assert.equal((await call('POST', `/auksjon/lots/${id}/settle`, 'kare', { outcome: 'done' })).data.status, 'done')
+  })
+
+  it('keeps pictures of a lot, which anyone with the address can fetch', async () => {
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]).toString('base64')
+    const added = await call('POST', `/auksjon-bilder/lots/${innsalgId}`, 'kare', { image: jpeg })
+    assert.equal(added.status, 201, JSON.stringify(added.data))
+    assert.equal((await call('POST', `/auksjon-bilder/lots/${innsalgId}`, 'dev', { image: jpeg })).status, 403)
+    assert.equal((await call('POST', `/auksjon-bilder/lots/${innsalgId}`, 'kare', { image: Buffer.from('png?').toString('base64') })).status, 400)
+    const res = await fetch(`${API}${added.data.url}`)
+    assert.equal(res.status, 200)
+    assert.equal(res.headers.get('content-type'), 'image/jpeg')
+    const lot = await call('GET', `/auksjon/lots/${innsalgId}`, 'dev')
+    assert.equal(lot.data.image, added.data.url)
+    assert.equal(lot.data.images.length, 1)
+  })
+
+  it('deletes drafts, but nothing that has moved coins', async () => {
+    const window = (await call('GET', '/auksjon', 'kare')).data.auctions.find((a: any) => a.id === auctionId).windows[0]
+    const draft = await call('POST', `/auksjon/windows/${window.id}/lots`, 'kare', { title: 'Utkast', startPrice: 50 })
+    assert.equal((await call('DELETE', `/auksjon/lots/${draft.data.id}`, 'kare')).status, 200)
+    assert.equal((await call('DELETE', `/auksjon/auctions/${auctionId}`, 'kare')).status, 409)
+  })
+
+  it('shows whatever is on at one address, with how it has gone so far', async () => {
+    const now = await call('GET', '/auksjon/live', 'dev')
+    assert.equal(now.status, 200, JSON.stringify(now.data))
+    assert.equal(now.data.auction.id, auctionId)
+    assert.equal(now.data.open, null)
+    const { stats } = now.data
+    assert.deepEqual([stats.sold, stats.done, stats.failed, stats.waiting, stats.upcoming], [3, 2, 1, 0, 0])
+    assert.equal(stats.innsalgCoins, 90)
+    assert.equal(stats.utkjopCoins, 10, 'what was not done does not count')
+    assert.equal(stats.earner.member.name, 'Ola Nordmann')
+    assert.equal(stats.earner.amount, 90)
+    assert.equal(stats.recent.length, 3)
+    assert.deepEqual(stats.waitingLots, [], 'everything sold has been marked')
+    assert.deepEqual(
+      now.data.windows.map((w: any) => [w.title, w.lots, w.left, w.live]),
+      [['Innsalg', 1, 0, false], ['Utkjøp', 2, 0, false]],
+      'drafts are left out',
+    )
+  })
+})
