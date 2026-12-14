@@ -94,6 +94,19 @@ const users = new Map<string, MockUser>([
       createdAt: '2025-01-01T12:00:00Z',
     },
   ],
+  // Runs the auction at auksjon.tebonsma.no
+  [
+    'kare',
+    {
+      email: 'kare@tebonsma.test',
+      displayName: 'Kåre Kjøpsmann',
+      firstName: 'Kåre',
+      lastName: 'Kjøpsmann',
+      avatar: null,
+      groups: ['medlemmer', 'kjopsmann'],
+      createdAt: '2025-01-01T12:00:00Z',
+    },
+  ],
   // An account that can log in but isn't a member, like the board's
   [
     'styret',

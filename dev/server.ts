@@ -24,8 +24,8 @@ process.env.SITE_URL ??= 'http://localhost:5173'
 process.env.VEDTEKTER_PUBLISH_KEY ??= 'mock'
 // The bot asks Claude about the news; only with --bots
 if (!process.argv.includes('--bots')) process.env.BOTS ??= 'off'
-// The site, TebBet (bet.tebonsma.no), The Tebonsma Times and Tebonsma Tidsskrift on their own dev ports
-process.env.ALLOWED_ORIGINS ??= 'http://localhost:5173,http://localhost:5174,http://localhost:5175,http://localhost:5176'
+// The site, TebBet (bet.tebonsma.no), The Tebonsma Times, Tebonsma Tidsskrift and the auction on their own dev ports
+process.env.ALLOWED_ORIGINS ??= 'http://localhost:5173,http://localhost:5174,http://localhost:5175,http://localhost:5176,http://localhost:5177'
 // Send later talks to the mock login server, which gives out tokens to anyone
 process.env.MAIL_OFFLINE_CLIENT_ID ??= 'tebonsma-mail'
 process.env.MAIL_OFFLINE_CLIENT_SECRET ??= 'mock'
@@ -58,4 +58,5 @@ await import('../src/server.ts')
 if (process.argv.includes('--demo')) {
   await import('./demo.ts')
   await import('./demo-press.ts')
+  await import('./demo-auction.ts')
 }
