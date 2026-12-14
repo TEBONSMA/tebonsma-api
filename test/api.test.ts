@@ -2108,3 +2108,100 @@ describe('the auction, more', () => {
     assert.equal((await call('GET', '/auksjon/suggestions', 'dev')).data.length, 1)
   })
 })
+
+describe('Tipps', () => {
+  const balance = async (user: string) => (await call('GET', '/tipps', user)).data.balance as number
+  const pushedTo = (name: string) => pushes.filter(push => push.endpoint.endsWith(`/${name}`))
+  let ids: Record<string, string> = {}
+
+  it('is for members, who are all each other’s contacts', async () => {
+    assert.equal((await call('GET', '/tipps', 'styret')).status, 403)
+    const front = await call('GET', '/tipps', 'dev')
+    assert.equal(front.status, 200, JSON.stringify(front.data))
+    const names = front.data.contacts.map((c: any) => c.member.name)
+    assert.ok(names.includes('Kari Nordmann') && names.includes('Ola Nordmann'))
+    assert.ok(!names.includes('Dev Bruker'), 'not oneself')
+    assert.ok(!names.includes('Tebonsma Hovedstyre'), 'only members')
+    assert.equal(front.data.maxTransfer, 1000)
+    ids = Object.fromEntries(front.data.contacts.map((c: any) => [c.member.name, c.member.id]))
+    ids['Dev Bruker'] = (await call('GET', '/tipps', 'kari')).data.contacts.find((c: any) => c.member.name === 'Dev Bruker').member.id
+    await call('POST', '/push/subscriptions', 'kari', {
+      site: 'tipps',
+      subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/kari-tipps', keys: { p256dh: 'B' + 'x'.repeat(86), auth: 'a'.repeat(22) } },
+    })
+  })
+
+  it('sends coins with a message, within the balance and the limit', async () => {
+    const [dev, kari] = [await balance('dev'), await balance('kari')]
+    const sent = await call('POST', `/tipps/chat/${ids['Kari Nordmann']}/payments`, 'dev', { amount: 100, text: 'Pizza' })
+    assert.equal(sent.status, 201, JSON.stringify(sent.data))
+    assert.deepEqual(
+      sent.data.items.map((i: any) => [i.kind, i.mine, i.amount, i.text]),
+      [['payment', true, 100, 'Pizza']],
+    )
+    assert.equal(await balance('dev'), dev - 100)
+    assert.equal(await balance('kari'), kari + 100)
+    const told = await until(async () => pushedTo('kari-tipps'), list => list.length > 0, 5)
+    assert.equal(told[0].title, 'Dev Bruker sendte deg 100 ₮')
+    assert.equal(told[0].body, 'Pizza')
+    assert.equal(told[0].url, `/chat/${ids['Dev Bruker']}`)
+
+    assert.equal((await call('POST', `/tipps/chat/${ids['Kari Nordmann']}/payments`, 'dev', { amount: 1001 })).status, 400)
+    assert.equal((await call('POST', `/tipps/chat/${ids['Kari Nordmann']}/payments`, 'dev', { amount: 0 })).status, 400)
+    assert.equal((await call('POST', `/tipps/chat/${ids['Dev Bruker']}/payments`, 'dev', { amount: 5 })).status, 400, 'not to oneself')
+    const poor = await balance('ola')
+    if (poor < 1000) {
+      const short = await call('POST', `/tipps/chat/${ids['Kari Nordmann']}/payments`, 'ola', { amount: poor + 1 })
+      assert.equal(short.status, 409)
+      assert.equal(short.data.error, `Du har bare ${poor.toLocaleString('nb-NO')} ₮`)
+    }
+
+    const ledger = (await call('GET', '/bet/ledger', 'kari')).data
+    assert.equal(ledger[0].kind, 'transfer-in')
+    assert.equal(ledger[0].transfer.counterpart.name, 'Dev Bruker')
+    assert.equal(ledger[0].transfer.message, 'Pizza')
+  })
+
+  it('keeps a chat, with what is unread', async () => {
+    await call('POST', `/tipps/chat/${ids['Dev Bruker']}/messages`, 'kari', { text: 'Takk!' })
+    assert.equal((await call('POST', `/tipps/chat/${ids['Dev Bruker']}/messages`, 'kari', { text: '' })).status, 400)
+    let front = await call('GET', '/tipps', 'dev')
+    const withKari = front.data.contacts.find((c: any) => c.member.name === 'Kari Nordmann')
+    assert.equal(front.data.contacts[0].member.name, 'Kari Nordmann', 'the latest chat first')
+    assert.deepEqual([withKari.last.kind, withKari.last.text, withKari.last.mine, withKari.unread], ['message', 'Takk!', false, 1])
+    await call('POST', `/tipps/chat/${ids['Kari Nordmann']}/read`, 'dev')
+    front = await call('GET', '/tipps', 'dev')
+    assert.equal(front.data.contacts.find((c: any) => c.member.name === 'Kari Nordmann').unread, 0)
+  })
+
+  it('asks for coins, which the one asked pays or declines, and the one asking can take back', async () => {
+    const [dev, kari] = [await balance('dev'), await balance('kari')]
+    const asked = await call('POST', `/tipps/chat/${ids['Dev Bruker']}/requests`, 'kari', { amount: 50, text: 'Taxi' })
+    assert.equal(asked.status, 201)
+    const request = asked.data.items.at(-1)
+    assert.deepEqual([request.kind, request.status, request.mine], ['request', 'pending', true])
+    assert.ok(new Date(request.expiresAt).getTime() > Date.now() + 6 * 24 * 60 * 60 * 1000, 'a week to answer')
+    const waiting = (await call('GET', '/tipps', 'dev')).data.waiting
+    assert.deepEqual(waiting.map((w: any) => [w.amount, w.member.name]), [[50, 'Kari Nordmann']])
+    assert.equal((await call('POST', `/tipps/requests/${request.id}/pay`, 'kari')).status, 404, 'not by the one asking')
+
+    const paid = await call('POST', `/tipps/requests/${request.id}/pay`, 'dev')
+    assert.equal(paid.status, 200, JSON.stringify(paid.data))
+    assert.equal(paid.data.items.at(-1).status, 'paid')
+    assert.equal(await balance('dev'), dev - 50)
+    assert.equal(await balance('kari'), kari + 50)
+    assert.equal((await call('POST', `/tipps/requests/${request.id}/pay`, 'dev')).data.error, 'Forespørselen er allerede besvart')
+    assert.equal((await call('GET', '/tipps', 'dev')).data.waiting.length, 0)
+    const told = await until(async () => pushedTo('kari-tipps'), list => list.some(p => p.title === 'Dev Bruker betalte 50 ₮'), 5)
+    assert.ok(told.some(p => p.title === 'Dev Bruker betalte 50 ₮'))
+
+    const second = (await call('POST', `/tipps/chat/${ids['Dev Bruker']}/requests`, 'kari', { amount: 30 })).data.items.at(-1)
+    assert.equal((await call('POST', `/tipps/requests/${second.id}/decline`, 'dev')).data.items.at(-1).status, 'declined')
+    assert.equal((await call('POST', `/tipps/requests/${second.id}/pay`, 'dev')).status, 409)
+
+    const third = (await call('POST', `/tipps/chat/${ids['Dev Bruker']}/requests`, 'kari', { amount: 20 })).data.items.at(-1)
+    assert.equal((await call('POST', `/tipps/requests/${third.id}/withdraw`, 'dev')).status, 404, 'only the one asking')
+    assert.equal((await call('POST', `/tipps/requests/${third.id}/withdraw`, 'kari')).data.items.at(-1).status, 'withdrawn')
+    assert.equal(await balance('dev'), dev - 50)
+  })
+})
