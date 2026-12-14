@@ -3,6 +3,18 @@ import { bodyLimit } from 'hono/body-limit'
 import { HTTPException } from 'hono/http-exception'
 import {
   addImage,
+  checkLot,
+  favouriteCounts,
+  favouritesOf,
+  handleSuggestion,
+  listSuggestions,
+  newSuggestions,
+  setFavourite,
+  starredBy,
+  suggest,
+  suggestionRow,
+  withdrawSuggestion,
+  type SuggestionRow,
   auctionOfLot,
   bestOf,
   bidsOf,
@@ -125,6 +137,9 @@ const imageUrl = (id: string) => `/auksjon-bilder/${id}`
 interface View {
   manager: boolean
   members: Map<string, PublicMember>
+  // The lots the caller has starred, and how many have starred each lot
+  starred: Set<string>
+  stars: Map<string, number>
 }
 
 const person = (view: View, username: string | null) => (username ? (view.members.get(username) ?? null) : null)
@@ -143,7 +158,13 @@ async function viewFor(c: Context<Env>, lots: LotRow[], extra: string[] = []) {
   const bids = new Map(lots.map(lot => [lot.id, bidsOf(lot.id)]))
   const usernames = peopleIn(lots, bids)
   for (const username of extra) usernames.add(username)
-  const view: View = { manager: canManage(c.get('caller')), members: await getMembers(usernames) }
+  const caller = c.get('caller')
+  const view: View = {
+    manager: canManage(caller),
+    members: await getMembers(usernames),
+    starred: favouritesOf(caller.username),
+    stars: favouriteCounts(),
+  }
   return { view, bids }
 }
 
@@ -179,6 +200,8 @@ function card(view: View, lot: LotRow, bids: BidRow[]) {
     fine: lot.fine,
     fined: person(view, lot.fined),
     note: lot.note,
+    favourite: view.starred.has(lot.id),
+    favourites: view.stars.get(lot.id) ?? 0,
     ...(view.manager && { minPrice: lot.min_price }),
   }
 }
@@ -232,6 +255,7 @@ auctionRoutes.get('/auksjon', async c => {
     balance: balanceOf(caller.username),
     canManage: view.manager,
     isAdmin: isAdmin(caller),
+    suggestions: view.manager ? newSuggestions() : 0,
     auctions: auctions.map(auction => ({
       id: auction.id,
       title: auction.title,
@@ -349,11 +373,17 @@ auctionRoutes.get('/auksjon/me', async c => {
        ORDER BY COALESCE(settled_at, closed_at, created_at) DESC`,
     )
     .all(username, username, username) as unknown as LotRow[]
-  const { view, bids } = await viewFor(c, rows, [username])
+  const isManager = canManage(c.get('caller'))
+  const starred = [...favouritesOf(username)]
+    .map(id => requireLot(id))
+    .filter(lot => visible({ manager: isManager }, lot))
+    .sort((a, b) => a.number - b.number)
+  const { view, bids } = await viewFor(c, [...rows, ...starred], [username])
   ensureAccount(username)
   return c.json({
     me: person(view, username),
     balance: balanceOf(username),
+    favourites: starred.map(lot => card(view, lot, bids.get(lot.id)!)),
     lots: rows
       .filter(lot => lot.status === 'sold' || lot.status === 'done' || lot.status === 'failed')
       .map(lot => ({ ...card(view, lot, bids.get(lot.id)!), auction: requireAuction(auctionOfLot(lot)).title })),
@@ -507,7 +537,10 @@ auctionRoutes.post('/auksjon/windows/:id/lots', async c => {
   const window = requireWindow(c.req.param('id'))
   const body = await readBody(c)
   const input = await readLot({ excluded: [], step: DEFAULT_STEP, ...body, kind: body.kind ?? (window.kind === 'innsalg' ? 'innsalg' : undefined) }, false)
+  const suggestion = typeof body.suggestionId === 'string' ? suggestionRow(body.suggestionId) : undefined
   const id = createLot(window.id, input as LotInput, by)
+  // Made from a member's suggestion: it is used now
+  if (suggestion) handleSuggestion(suggestion.id, 'used', by, id)
   return c.json(await detail(c, requireLot(id)), 201)
 })
 
@@ -622,7 +655,14 @@ function pushWindowStarted(by: string, auction: AuctionRow, window: WindowRow, l
 auctionRoutes.post('/auksjon/lots/:id/start', async c => {
   const by = manager(c)
   const { lot, window, firstInWindow } = startLot(c.req.param('id'), by)
+  // The first lot of a window is in the push to everyone, so those who starred it get no second one
   if (firstInWindow) pushWindowStarted(by, requireAuction(window.auction_id), window, lot)
+  else {
+    push(
+      starredBy(lot.id).filter(username => username !== by),
+      { title: 'Favoritten din er i gang', body: `«${lot.title}» er under hammeren nå.`, url: `/live/${window.auction_id}`, tag: `objekt-${lot.id}-start` },
+    )
+  }
   return c.json(await detail(c, lot))
 })
 
@@ -720,4 +760,129 @@ auctionRoutes.post('/auksjon-bilder/lots/:id', requireCaller, bodyLimit({ maxSiz
   const lot = requireLot(c.req.param('id'))
   const id = addImage(lot.id, bytes)
   return c.json({ id, url: imageUrl(id) }, 201)
+})
+
+// --- Favourites ---
+
+auctionRoutes.put('/auksjon/lots/:id/favourite', async c => {
+  const lot = requireLot(c.req.param('id'))
+  if (!visible({ manager: canManage(c.get('caller')) }, lot)) throw new HTTPException(404, { message: 'Finner ikke objektet' })
+  setFavourite(lot.id, c.get('caller').username, true)
+  return c.json(await detail(c, lot))
+})
+
+auctionRoutes.delete('/auksjon/lots/:id/favourite', async c => {
+  const lot = requireLot(c.req.param('id'))
+  setFavourite(lot.id, c.get('caller').username, false)
+  return c.json(await detail(c, lot))
+})
+
+// --- Suggestions from the members ---
+
+const MAX_SUGGESTION_TITLE = 120
+const MAX_SUGGESTION_TEXT = 1000
+
+async function suggestions(c: Context<Env>, rows: SuggestionRow[]) {
+  const members = await getMembers(rows.map(row => row.username))
+  return rows.map(row => ({
+    id: row.id,
+    kind: row.kind,
+    title: row.title,
+    description: row.description,
+    status: row.status,
+    lotId: row.lot_id,
+    member: members.get(row.username) ?? null,
+    createdAt: row.created_at,
+  }))
+}
+
+// The kjøpsmann sees every one waiting and the last ones handled; a member sees their own
+auctionRoutes.get('/auksjon/suggestions', async c => {
+  const caller = c.get('caller')
+  return c.json(await suggestions(c, listSuggestions(canManage(caller) ? null : caller.username)))
+})
+
+auctionRoutes.post('/auksjon/suggestions', async c => {
+  const body = await readBody(c)
+  if (!WINDOW_KINDS.includes(body.kind as WindowKind)) throw bad('Velg innsalg eller utkjøp')
+  const title = readLine(body.title, 'Tittelen', MAX_SUGGESTION_TITLE)
+  if (!title) throw bad('Skriv hva utfordringen er')
+  const description = readText(body.description ?? '', 'Beskrivelsen', MAX_SUGGESTION_TEXT)
+  const id = suggest(c.get('caller').username, { kind: body.kind as WindowKind, title, description })
+  return c.json(await suggestions(c, [suggestionRow(id)!]).then(list => list[0]), 201)
+})
+
+auctionRoutes.delete('/auksjon/suggestions/:id', c => {
+  withdrawSuggestion(c.req.param('id'), c.get('caller').username)
+  return c.json({ ok: true })
+})
+
+// The kjøpsmann puts one aside, or takes it back to the list
+auctionRoutes.post('/auksjon/suggestions/:id/dismiss', c => {
+  handleSuggestion(c.req.param('id'), 'dismissed', manager(c))
+  return c.json({ ok: true })
+})
+
+auctionRoutes.post('/auksjon/suggestions/:id/restore', c => {
+  handleSuggestion(c.req.param('id'), 'new', manager(c))
+  return c.json({ ok: true })
+})
+
+// --- Import ---
+
+const MAX_IMPORT = 50
+
+// Many lots at once, as JSON: what the kjøpsmann pastes in, often made in a chat with Claude.
+// Members are named as they are called on the sites («Johan»), or by their public id. Either
+// every lot goes in or none does.
+auctionRoutes.post('/auksjon/windows/:id/import', async c => {
+  const by = manager(c)
+  const window = requireWindow(c.req.param('id'))
+  const body = await readBody(c)
+  const raw = body.lots
+  if (!Array.isArray(raw) || raw.length === 0) throw bad('Fant ingen objekter å importere')
+  if (raw.length > MAX_IMPORT) throw bad(`Du kan importere opptil ${MAX_IMPORT} objekter om gangen`)
+  const publishAt = body.publishAt == null ? null : readTime(body.publishAt)
+
+  const byName = new Map((await listMembers('')).map(member => [member.name.toLocaleLowerCase('nb'), member.id]))
+  const known = new Set(byName.values())
+  const memberId = (name: unknown, i: number) => {
+    if (typeof name !== 'string') throw bad(`Objekt ${i + 1}: ugyldig medlem`)
+    const id = known.has(name) ? name : byName.get(name.trim().toLocaleLowerCase('nb'))
+    if (!id) throw bad(`Objekt ${i + 1}: fant ikke medlemmet «${name}»`)
+    return id
+  }
+
+  const inputs: LotInput[] = []
+  for (const [i, entry] of raw.entries()) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw bad(`Objekt ${i + 1}: ugyldig`)
+    const lot = entry as Record<string, unknown>
+    const named: Record<string, unknown> = {
+      ...lot,
+      target: lot.target == null ? null : memberId(lot.target, i),
+      excluded: Array.isArray(lot.excluded) ? lot.excluded.map(name => memberId(name, i)) : [],
+    }
+    try {
+      const input = (await readLot(
+        {
+          description: '',
+          step: DEFAULT_STEP,
+          minPrice: null,
+          startPrice: null,
+          deadline: null,
+          publishAt,
+          ...named,
+          kind: named.kind ?? (window.kind === 'innsalg' ? 'innsalg' : undefined),
+        },
+        false,
+      )) as LotInput
+      checkLot(window, input)
+      inputs.push(input)
+    } catch (err) {
+      if (err instanceof HTTPException) throw bad(`Objekt ${i + 1}: ${err.message}`)
+      throw err
+    }
+  }
+  const ids = inputs.map(input => createLot(window.id, input, by))
+  return c.json({ created: ids.length, ids }, 201)
 })
