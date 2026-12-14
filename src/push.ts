@@ -7,7 +7,7 @@ import { db, transaction } from './db.ts'
 // a subscription and hands it in here; the API then sends through the browser maker's push
 // service (Google, Apple, Mozilla, Microsoft), end-to-end encrypted to that one browser.
 
-export const PUSH_SITES = ['teb', 'tebbet', 'times', 'tidsskrift'] as const
+export const PUSH_SITES = ['teb', 'tebbet', 'times', 'tidsskrift', 'auksjon'] as const
 export type PushSite = (typeof PUSH_SITES)[number]
 
 // What the site's service worker shows: url is a path on that site, opened when it is tapped.
