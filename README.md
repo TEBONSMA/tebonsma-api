@@ -444,6 +444,8 @@ What is pushed, after the change is saved:
 | `auksjon` | The first lot in a window starts | Every member with notifications on, but the kjøpsmann |
 | `auksjon` | A lot is sold, or the winner of a velg lot picks who does it | The winner, and the one who must do it |
 | `auksjon` | A sold lot is marked done or not done | The winner, the one who did it or should have, and whoever was fined |
+| `auksjon` | A starred lot starts, unless it is the first in its window, which everyone hears about | Those who starred it |
+| `auksjon` | Every five minutes, if lots have been published since the last look: one push per member about them all | Every member with notifications on, leaving out lots they are kept out of or made themselves |
 | `times`, `tidsskrift` | Every five minutes, if articles have come out in the paper since the last look: one push per member about them all. An article set for later is news when its time comes; one backdated to before the last look never is | Every member with notifications on for that paper, leaving out articles they wrote or published themselves |
 
 Only addresses at the push services above are accepted, never one inside the network, since
@@ -536,6 +538,11 @@ unsold. One lot is open at a time in an auction.
   marked yet can be opened again, which gives the reservation back.
 - Members see a lot from its publish time. Pictures are JPEG, made smaller by the site, and
   anyone with their random address can fetch them.
+- Members can star lots, to hear when one starts, and send the kjøpsmann suggestions for
+  challenges, which the kjøpsmann can make into lots.
+- The kjøpsmann can import many lots into a window at once as JSON, with members named as they
+  are called on the sites. Either all of them go in or none does.
+- An auction can belong to an event in the calendar; the event then lists it for members.
 
 Everything needs a member's login, except the pictures.
 
@@ -564,6 +571,12 @@ Everything needs a member's login, except the pictures.
 | PUT | `/auksjon/lots/:id/target` | Who does a sold velg lot: `{ target }` (kjøpsmann) |
 | POST | `/auksjon/lots/:id/settle` | `{ outcome: 'done' \| 'failed', refund, fine, fined, note }` (kjøpsmann) |
 | POST | `/auksjon/lots/:id/reverse` | Undo the mark (admins) |
+| PUT, DELETE | `/auksjon/lots/:id/favourite` | Star a lot, or take the star away |
+| GET | `/auksjon/suggestions` | Suggestions: every one waiting and the last 30 handled for the kjøpsmann, a member's own for them |
+| POST | `/auksjon/suggestions` | Suggest a challenge: `{ kind: 'innsalg' \| 'utkjop', title, description }`. Up to 20 waiting per member |
+| DELETE | `/auksjon/suggestions/:id` | Take back one's own, while it waits |
+| POST | `/auksjon/suggestions/:id/dismiss`, `/restore` | Put one aside, or back on the list (kjøpsmann). Making a lot with `suggestionId` marks it used |
+| POST | `/auksjon/windows/:id/import` | Many lots at once: `{ lots: [{ title, kind, description, startPrice, minPrice, step, target, deadline, publishAt, excluded }], publishAt }`, up to 50. `target` and `excluded` name members («Johan») or give their public id. `publishAt` for the whole import applies to lots without their own; without either they are drafts (kjøpsmann) |
 
 ## Requirements
 
@@ -608,6 +621,7 @@ Everything needs a member's login, except the pictures.
 | `VAPID_SUBJECT` | `https://tebonsma.no` | Where the push services can reach whoever runs the API (an `https:` or `mailto:` address) |
 | `NEW_MARKETS_CHECK_SECONDS` | `3600` | How often TebBet's members hear about new markets. The first look after a fresh start of the database only starts the clock |
 | `NEW_ARTICLES_CHECK_SECONDS` | `300` | How often the papers' readers hear about new articles, which the first look only starts the clock for, as above |
+| `NEW_LOTS_CHECK_SECONDS` | `300` | How often the auction's members hear about newly published lots, the same way |
 | `PLAY_TIME_SPEED` | `1` | How much faster time in TebBet counts for Spillepause. Only for the tests |
 | `CRASH_SPEED` | `1` | How much faster Fyllekjøring's multiplier climbs than usual (2x after about 7 s). Only for trying it out and for the tests |
 
