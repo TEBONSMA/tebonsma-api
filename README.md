@@ -422,7 +422,7 @@ patched by hand, and the LDAP password login stays, so phone mail apps keep work
 
 ### Push notifications
 
-The sites (tebonsma.no, TebBet, the two papers and the auction) can be installed on a phone or computer (as a PWA) and turn on push notifications
+The sites (tebonsma.no, TebBet, the two papers, the auction and Tipps) can be installed on a phone or computer (as a PWA) and turn on push notifications
 per browser. The site subscribes through the browser's push service and hands the subscription
 in here; the API then pushes, end-to-end encrypted (Web Push with VAPID), through Google,
 Apple, Mozilla or Microsoft. Tapping a notification opens `url` on the site that subscribed.
@@ -430,7 +430,7 @@ Apple, Mozilla or Microsoft. Tapping a notification opens `url` on the site that
 | Method | Path | What |
 |---|---|---|
 | GET | `/push/key` | The API's public VAPID key, which the browser subscribes with. `null` while push is off. No login needed |
-| POST | `/push/subscriptions` | Turn notifications on for this browser: `{ site: 'teb' \| 'tebbet' \| 'times' \| 'tidsskrift' \| 'auksjon', subscription }`, where `subscription` is the browser's `PushSubscription` as JSON. A browser already handed in moves to the member asking |
+| POST | `/push/subscriptions` | Turn notifications on for this browser: `{ site: 'teb' \| 'tebbet' \| 'times' \| 'tidsskrift' \| 'auksjon' \| 'tipps', subscription }`, where `subscription` is the browser's `PushSubscription` as JSON. A browser already handed in moves to the member asking |
 | DELETE | `/push/subscriptions` | Turn them off: `{ endpoint }` |
 
 What is pushed, after the change is saved:
@@ -446,6 +446,7 @@ What is pushed, after the change is saved:
 | `auksjon` | A sold lot is marked done or not done | The winner, the one who did it or should have, and whoever was fined |
 | `auksjon` | A starred lot starts, unless it is the first in its window, which everyone hears about | Those who starred it |
 | `auksjon` | Every five minutes, if lots have been published since the last look: one push per member about them all | Every member with notifications on, leaving out lots they are kept out of or made themselves |
+| `tipps` | A message, payment or request, or an answer to a request | The other member in the chat |
 | `times`, `tidsskrift` | Every five minutes, if articles have come out in the paper since the last look: one push per member about them all. An article set for later is news when its time comes; one backdated to before the last look never is | Every member with notifications on for that paper, leaving out articles they wrote or published themselves |
 
 Only addresses at the push services above are accepted, never one inside the network, since
@@ -577,6 +578,30 @@ Everything needs a member's login, except the pictures.
 | DELETE | `/auksjon/suggestions/:id` | Take back one's own, while it waits |
 | POST | `/auksjon/suggestions/:id/dismiss`, `/restore` | Put one aside, or back on the list (kjøpsmann). Making a lot with `suggestionId` marks it used |
 | POST | `/auksjon/windows/:id/import` | Many lots at once: `{ lots: [{ title, kind, description, startPrice, minPrice, step, target, deadline, publishAt, excluded }], publishAt }`, up to 50. `target` and `excluded` name members («Johan») or give their public id. `publishAt` for the whole import applies to lots without their own; without either they are drafts (kjøpsmann) |
+
+### Tipps
+
+Tipps (tipps.tebonsma.no, the `tipps` repo) lets members send each other TEB coins, ask each
+other for them, and write to each other. Every other member is a contact, and each pair has one
+chat with the messages, payments and requests in it.
+
+- A payment moves the coins at once, as a `transfer-out` and a `transfer-in` row in the account
+  statement, with what was sent. Up to 1 000 coins at a time, and never more than the sender has.
+- A request waits for the one asked to pay or decline it, for a week; the one asking can take it
+  back until then. Paying moves the coins as above.
+- The other member gets a push about each message, payment and request, and about a request
+  being paid or declined.
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/tipps` | The caller's balance, every other member with the last thing in their chat and how much is unread, the latest chats first, and the requests waiting for the caller |
+| GET | `/tipps/chat/:id` | The chat with a member, by their public id, oldest first |
+| POST | `/tipps/chat/:id/read` | The caller has read it |
+| POST | `/tipps/chat/:id/messages` | Write: `{ text }` |
+| POST | `/tipps/chat/:id/payments` | Send coins: `{ amount, text }` |
+| POST | `/tipps/chat/:id/requests` | Ask for coins: `{ amount, text }`. Up to five waiting from one member to another |
+| POST | `/tipps/requests/:id/pay`, `/decline` | Answer a request (the one asked) |
+| POST | `/tipps/requests/:id/withdraw` | Take a request back (the one asking) |
 
 ## Requirements
 
