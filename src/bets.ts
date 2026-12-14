@@ -463,6 +463,7 @@ interface MarketRow {
   winner_id: string | null
   result_value: number | null
   created_at: string
+  settled_by: string | null
   settled_at: string | null
   rule: string | null
   bot_key: string | null
@@ -1880,6 +1881,164 @@ export async function getLeaderboard() {
 
 // A member's page, by their public id: where they stand on the leaderboard and their slips.
 // Bets are open to every member anyway; the account statement stays the member's own.
+// --- New markets, since the member last looked ---
+
+db.exec(`
+  -- When each member last opened the list of new markets
+  CREATE TABLE IF NOT EXISTS bet_news_seen (
+    username TEXT PRIMARY KEY,
+    seen_at  TEXT NOT NULL
+  );
+`)
+
+// A member who has never looked sees the last week's
+const NEWS_FIRST_DAYS = 7
+
+// The markets that have opened since the member last looked, newest first: still open, and not
+// ones they made themselves
+export function newMarkets(viewer: Viewer) {
+  const seen = (db.prepare('SELECT seen_at FROM bet_news_seen WHERE username = ?').get(viewer.username) as { seen_at: string } | undefined)
+    ?.seen_at
+  const since = seen ?? new Date(Date.now() - NEWS_FIRST_DAYS * 24 * 60 * 60 * 1000).toISOString()
+  const rows = db
+    .prepare(
+      `SELECT m.id, m.question, m.closes_at, m.created_at, m.event_id, m.group_id,
+         COALESCE(e.title, g.title) AS place
+       FROM bet_markets m LEFT JOIN events e ON e.post_id = m.event_id LEFT JOIN bet_groups g ON g.id = m.group_id
+       WHERE m.created_at > ? AND m.status = 'open' AND (m.closes_at IS NULL OR m.closes_at > ?) AND m.created_by != ?
+       ORDER BY m.created_at DESC LIMIT 50`,
+    )
+    .all(since, now(), viewer.username) as {
+    id: string
+    question: string
+    closes_at: string | null
+    created_at: string
+    event_id: string | null
+    group_id: string | null
+    place: string | null
+  }[]
+  return {
+    since,
+    markets: rows.map(row => ({
+      id: row.id,
+      question: row.question,
+      closesAt: row.closes_at,
+      createdAt: row.created_at,
+      where: row.place ? { kind: row.event_id ? ('event' as const) : ('group' as const), id: (row.event_id ?? row.group_id)!, title: row.place } : null,
+    })),
+  }
+}
+
+export function sawNewMarkets(viewer: Viewer) {
+  db.prepare(
+    'INSERT INTO bet_news_seen (username, seen_at) VALUES (?, ?) ON CONFLICT (username) DO UPDATE SET seen_at = excluded.seen_at',
+  ).run(viewer.username, now())
+}
+
+// --- One market on its own page ---
+
+interface HistoryRow {
+  outcome_id: string | null
+  side: Side | null
+  line: number | null
+  shares: number
+  created_at: string
+}
+
+// How the odds have moved: the market maker replayed from the opening, one bet at a time. An
+// over/under market is told as over and under its opening line, since its numbers are many.
+function historyOf(market: MarketRow, outcomes: OutcomeRow[]) {
+  const picks = db
+    .prepare(
+      `SELECT s.outcome_id, s.side, s.line, s.shares, sl.created_at FROM bet_selections s JOIN bet_slips sl ON sl.id = s.slip_id
+       WHERE s.market_id = ? ORDER BY sl.created_at, s.rowid`,
+    )
+    .all(market.id) as unknown as HistoryRow[]
+  const shares = outcomes.map(o => o.opening_shares)
+  const lines =
+    market.kind === 'overunder'
+      ? [lineLabel('over', market.line!), lineLabel('under', market.line!)]
+      : outcomes.map(o => o.label)
+  const odds = () => {
+    const current = pricesOf(market, outcomes.map((o, i) => ({ ...o, shares: shares[i] })))
+    if (market.kind !== 'overunder') return current.map(p => toOdds(oddsAt(p)))
+    const over = outcomes.reduce((sum, o, i) => sum + (o.value! > market.line! ? current[i] : 0), 0)
+    return [toOdds(oddsAt(over)), toOdds(oddsAt(1 - over))]
+  }
+  const points = [{ at: market.created_at, odds: odds() }]
+  for (const pick of picks) {
+    outcomes.forEach((o, i) => {
+      const covered =
+        pick.outcome_id !== null
+          ? pick.outcome_id === o.id
+          : o.value !== null && (pick.side === 'over' ? o.value > pick.line! : o.value < pick.line!)
+      if (covered) shares[i] += pick.shares
+    })
+    points.push({ at: pick.created_at, odds: odds() })
+  }
+  return { lines, points }
+}
+
+interface MarketBetRow {
+  slip_id: string
+  username: string
+  stake: number
+  status: 'open' | 'won' | 'lost' | 'void'
+  payout: number
+  created_at: string
+  outcome_id: string | null
+  side: Side | null
+  line: number | null
+  odds: number
+  legs: number
+}
+
+// A market with everything about it: how the odds moved, every bet on it, and who decided it.
+// A member kept out of it sees the bets, but no odds, as elsewhere.
+export async function getMarketPage(viewer: Viewer, id: string) {
+  const row = findMarket(id)
+  const market = toMarket(row, viewer)
+  const outcomes = outcomesOf(row.id)
+  const labels = new Map(outcomes.map(o => [o.id, o.label]))
+  const bets = db
+    .prepare(
+      `SELECT sl.id AS slip_id, sl.username, sl.stake, sl.status, sl.payout, sl.created_at, s.outcome_id, s.side, s.line, s.odds,
+         (SELECT COUNT(*) FROM bet_selections x WHERE x.slip_id = sl.id) +
+         (SELECT COUNT(*) FROM bet_roulette_legs r WHERE r.slip_id = sl.id) AS legs
+       FROM bet_selections s JOIN bet_slips sl ON sl.id = s.slip_id
+       WHERE s.market_id = ? ORDER BY sl.created_at DESC`,
+    )
+    .all(row.id) as unknown as MarketBetRow[]
+  const people = await getMembers([...bets.map(bet => bet.username), ...(row.settled_by && row.settled_by !== 'tebbet-bot' ? [row.settled_by] : [])])
+  const where = row.event_id
+    ? (db.prepare('SELECT post_id AS id, title FROM events WHERE post_id = ?').get(row.event_id) as { id: string; title: string } | undefined)
+    : (db.prepare('SELECT id, title FROM bet_groups WHERE id = ?').get(row.group_id) as { id: string; title: string } | undefined)
+
+  return {
+    market,
+    where: where ? { kind: row.event_id ? ('event' as const) : ('group' as const), id: where.id, title: where.title } : null,
+    history: market.blocked ? null : historyOf(row, outcomes),
+    bets: bets.map(bet => ({
+      slipId: bet.slip_id,
+      member: people.get(bet.username) ?? null,
+      stake: bet.stake,
+      pick: bet.outcome_id ? (labels.get(bet.outcome_id) ?? '') : lineLabel(bet.side!, bet.line!),
+      odds: market.blocked ? null : toOdds(bet.odds),
+      // A combination: the slip has other picks too, and its payout is for all of them
+      combination: bet.legs > 1,
+      status: bet.status,
+      payout: bet.payout,
+      at: bet.created_at,
+    })),
+    players: new Set(bets.map(bet => bet.username)).size,
+    biggestPayout: bets.reduce((most, bet) => Math.max(most, bet.payout), 0),
+    // Who decided it: the bot, or a member
+    settledBy: !row.settled_by ? null : row.settled_by === 'tebbet-bot' ? { bot: true, member: null } : { bot: false, member: people.get(row.settled_by) ?? null },
+    // An admin can ask the bot to look now, on a market it decides that has closed and is open
+    botCanCheck: viewer.admin && !!row.rule && row.status === 'open' && stateOf(row) === 'closed',
+  }
+}
+
 export async function getMemberPage(viewer: Viewer, id: string, settled: boolean) {
   const username = usernameOf(id)
   if (!username) throw new HTTPException(404, { message: 'Medlemmet finnes ikke' })

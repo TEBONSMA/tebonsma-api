@@ -2205,3 +2205,96 @@ describe('Tipps', () => {
     assert.equal(await balance('dev'), dev - 50)
   })
 })
+
+describe('TebBet, one market', () => {
+  it('shows a market with how its odds moved, every bet on it and who decided it', async () => {
+    const group = await call('POST', '/bet/groups', 'admin', { title: 'Sportsquiz' })
+    const created = await call('POST', `/bet/groups/${group.data.id}/markets`, 'admin', {
+      question: 'Vinner Rosenborg?',
+      kind: 'yesno',
+      outcomes: [{ label: 'Ja', odds: 2 }, { label: 'Nei', odds: 2 }],
+      excluded: [],
+    })
+    const market = created.data
+    const [yes, no] = market.outcomes
+    assert.equal((await call('POST', '/bet/slips', 'petter', { slips: [{ stake: 100, selections: [{ outcomeId: yes.id, odds: yes.odds }] }] })).status, 201)
+    const now = (await call('GET', `/bet/markets/${market.id}`, 'eirik')).data.market.outcomes[1]
+    assert.equal((await call('POST', '/bet/slips', 'eirik', { slips: [{ stake: 50, selections: [{ outcomeId: no.id, odds: now.odds }] }] })).status, 201)
+
+    const page = await call('GET', `/bet/markets/${market.id}`, 'ola')
+    assert.equal(page.status, 200, JSON.stringify(page.data))
+    assert.equal(page.data.market.question, 'Vinner Rosenborg?')
+    assert.deepEqual(page.data.where, { kind: 'group', id: group.data.id, title: 'Sportsquiz' })
+    assert.deepEqual(page.data.history.lines, ['Ja', 'Nei'])
+    const points = page.data.history.points
+    assert.equal(points.length, 3, 'the opening and one point per bet')
+    assert.deepEqual(points[0].odds, [1.9, 1.9])
+    assert.ok(points[1].odds[0] < 1.9 && points[1].odds[1] > 1.9, 'a bet on Ja makes Ja shorter and Nei longer')
+    assert.deepEqual(points.at(-1).odds, page.data.market.outcomes.map((o: any) => o.odds), 'it ends where the market is now')
+    assert.deepEqual(
+      page.data.bets.map((b: any) => [b.member.name, b.pick, b.stake, b.combination]),
+      [['Eirik Doktor', 'Nei', 50, false], ['Petter Redaktør', 'Ja', 100, false]],
+      'newest first',
+    )
+    assert.equal(page.data.players, 2)
+    assert.equal(page.data.settledBy, null)
+    assert.equal(page.data.botCanCheck, false)
+
+    await call('POST', `/bet/markets/${market.id}/settle`, 'admin', { outcomeId: yes.id })
+    const decided = (await call('GET', `/bet/markets/${market.id}`, 'ola')).data
+    assert.deepEqual(decided.settledBy, { bot: false, member: decided.settledBy.member })
+    assert.equal(decided.settledBy.member.name, 'Admin Bruker')
+    assert.equal(decided.biggestPayout, decided.bets.find((b: any) => b.pick === 'Ja').payout)
+    assert.ok(decided.biggestPayout > 100)
+
+    assert.equal((await call('POST', `/bet/markets/${market.id}/check`, 'dev')).status, 403)
+    assert.equal((await call('POST', `/bet/markets/${market.id}/check`, 'admin')).status, 400, 'not a market the bot decides')
+    assert.equal((await call('GET', '/bet/markets/finnes-ikke', 'dev')).status, 404)
+  })
+})
+
+describe('TebBet, new markets and statistics', () => {
+  it('lists the markets that have opened since the member last looked', async () => {
+    const group = await call('POST', '/bet/groups', 'admin', { title: 'Nyheter i test' })
+    const make = (question: string) =>
+      call('POST', `/bet/groups/${group.data.id}/markets`, 'admin', {
+        question,
+        kind: 'yesno',
+        outcomes: [{ label: 'Ja', odds: 2 }, { label: 'Nei', odds: 2 }],
+        excluded: [],
+      })
+    await make('Blir det hvit jul?')
+    const first = await call('GET', '/bet/news', 'kari')
+    assert.equal(first.status, 200)
+    assert.ok(first.data.markets.some((m: any) => m.question === 'Blir det hvit jul?'), 'the last week’s, before the first look')
+    assert.ok(!(await call('GET', '/bet/news', 'admin')).data.markets.some((m: any) => m.question === 'Blir det hvit jul?'), 'not one’s own')
+    await call('POST', '/bet/news/seen', 'kari')
+    assert.equal((await call('GET', '/bet/news', 'kari')).data.markets.length, 0)
+
+    await make('Snør det til jul?')
+    const news = (await call('GET', '/bet/news', 'kari')).data.markets
+    assert.deepEqual(news.map((m: any) => [m.question, m.where.title]), [['Snør det til jul?', 'Nyheter i test']])
+  })
+
+  it('works out statistics per member and for everyone', async () => {
+    const board = (await call('GET', '/bet/leaderboard', 'kari')).data
+    const petter = (board.rows ?? board).find((row: any) => row.member.name === 'Petter Redaktør').member
+    const mine = await call('GET', `/bet/members/${petter.id}/stats`, 'kari')
+    assert.equal(mine.status, 200, JSON.stringify(mine.data))
+    const { odds, casino, balance } = mine.data
+    assert.ok(odds.slips >= 1 && odds.won >= 1)
+    assert.equal(odds.won + odds.lost + odds.open <= odds.slips, true)
+    assert.ok(odds.biggestWin.gain > 0 && odds.biggestWin.marketId)
+    assert.ok(odds.favouritePlace.title)
+    assert.ok(Array.isArray(casino.games))
+    assert.ok(balance.length >= 1 && typeof balance.at(-1).balance === 'number')
+    assert.equal((await call('GET', '/bet/members/finnes-ikke/stats', 'kari')).status, 404)
+
+    const all = await call('GET', '/bet/stats', 'kari')
+    assert.equal(all.status, 200, JSON.stringify(all.data))
+    assert.ok(all.data.totals.slips >= odds.slips)
+    assert.ok(all.data.mostPlayed.length >= 1)
+    assert.ok(all.data.records.biggestWin.member.name)
+    assert.ok(all.data.lists.slips.length >= 1)
+  })
+})

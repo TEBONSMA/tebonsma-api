@@ -350,13 +350,14 @@ interface MarketRow {
 }
 
 // A Claude market whose answer should be out: Claude looks it up, at most every twelve hours,
-// and after eight tries it is left to the admins. Null while there is nothing to decide on.
-export async function judgeClaude(marketId: string, rule: ClaudeRule): Promise<Verdict | null> {
-  if (!config.claude || Date.now() < Date.parse(rule.decideAfter)) return null
+// and after eight tries it is left to the admins. Null while there is nothing to decide on. When
+// an admin asks (now), Claude looks at once, whatever the time and the tries, within the budget.
+export async function judgeClaude(marketId: string, rule: ClaudeRule, now = false): Promise<Verdict | null> {
+  if (!config.claude || (!now && Date.now() < Date.parse(rule.decideAfter))) return null
   const check = db.prepare('SELECT tries, last_at FROM claude_checks WHERE market_id = ?').get(marketId) as
     | { tries: number; last_at: string }
     | undefined
-  if (check && (check.tries >= MAX_TRIES || Date.now() - Date.parse(check.last_at) < CHECK_EVERY_MS)) return null
+  if (!now && check && (check.tries >= MAX_TRIES || Date.now() - Date.parse(check.last_at) < CHECK_EVERY_MS)) return null
   if (overBudget()) return null
   const tries = (check?.tries ?? 0) + 1
   db.prepare(

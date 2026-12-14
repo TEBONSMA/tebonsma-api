@@ -18,7 +18,10 @@ import {
   getEvent,
   getGroup,
   getLeaderboard,
+  getMarketPage,
   getMemberPage,
+  newMarkets,
+  sawNewMarkets,
   getSlips,
   inGroup,
   type LayoutGroup,
@@ -61,7 +64,8 @@ import { currentFlight, launch, rounds, roundsOfMember, spinSlot, takeOut, tryFl
 import { MAX_CRASH } from './crash.ts'
 import { bad, readBody, viewerOf } from './feedRoutes.ts'
 import { planClaude, spentThisMonth } from './bots/claude.ts'
-import { decideAll } from './bots/index.ts'
+import { checkNow, decideAll, isChecking } from './bots/index.ts'
+import { memberStats, totalStats } from './betStats.ts'
 import { config } from './config.ts'
 import {
   assertCanPlay,
@@ -355,6 +359,34 @@ betRoutes.post('/bet/bot/decide', async c => {
   assertBotAdmin(viewerOf(c))
   await decideAll()
   return c.json({ ok: true })
+})
+// Statistics: one member's on their page, and everyone's on the statistics page
+betRoutes.get('/bet/members/:id/stats', c => {
+  const username = usernameOf(id(c))
+  if (!username) throw new HTTPException(404, { message: 'Medlemmet finnes ikke' })
+  return c.json(memberStats(username, viewerOf(c).username))
+})
+betRoutes.get('/bet/stats', async c => c.json(await totalStats(viewerOf(c).username)))
+// The markets that have opened since the member last looked, and that they have looked now
+betRoutes.get('/bet/news', c => c.json(newMarkets(viewerOf(c))))
+betRoutes.post('/bet/news/seen', c => {
+  sawNewMarkets(viewerOf(c))
+  return c.json({ ok: true })
+})
+// One market on its own page, with how its odds moved and every bet on it
+betRoutes.get('/bet/markets/:id', async c => {
+  const page = await getMarketPage(viewerOf(c), id(c))
+  return c.json({ ...page, botChecking: isChecking(page.market.id) })
+})
+// An admin asks the bot to look for the answer to a market now. It goes on in the background.
+betRoutes.post('/bet/markets/:id/check', async c => {
+  const viewer = viewerOf(c)
+  assertBotAdmin(viewer)
+  const page = await getMarketPage(viewer, id(c))
+  if (!page.botCanCheck) throw bad('Boten kan bare sjekke et spill den avgjør, som har stengt og ikke er avgjort')
+  if (!config.claude) throw bad('Claude-boten er ikke satt opp')
+  checkNow(page.market.id)
+  return c.json({ ...page, botChecking: true }, 202)
 })
 // What the site before groups asked for: the markets outside events
 betRoutes.get('/bet/other', async c => c.json(await getGroup(viewerOf(c), DEFAULT_GROUP)))
