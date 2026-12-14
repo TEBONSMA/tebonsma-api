@@ -4,7 +4,9 @@ import {
   createWindow,
   placeBid,
   sellLot,
+  setFavourite,
   settleLot,
+  suggest,
   startLot,
   unsellLot,
   type LotInput,
@@ -64,7 +66,7 @@ const sing = lot(innsalg, {
 })
 const speech = lot(innsalg, { title: 'Holde tale for kokken', description: 'Minst ett minutt, med skål til slutt.', startPrice: 100, deadline: at(3) })
 const plates = lot(innsalg, { title: 'Bære ut alle tallerkenene alene', startPrice: 200 })
-lot(innsalg, { title: 'Stå på hendene i 20 sekunder', startPrice: 250 })
+const handstand = lot(innsalg, { title: 'Stå på hendene i 20 sekunder', startPrice: 250 })
 lot(innsalg, { title: 'Lese opp et dikt om Buran', description: 'Selvskrevet, minst fire linjer.', startPrice: 120 })
 const jarritos = lot(innsalg, { title: 'Drikke en Jarritos på under ti sekunder', startPrice: 80 })
 
@@ -101,3 +103,7 @@ sellLot(dishes, kare, { target: null, winnerName: names.dev })
 startLot(sing, kare)
 bids(sing, [['kari', 150], ['ola', 130], ['dev', 110]])
 
+// Dev has starred a lot, and two members have suggestions waiting for the kjøpsmann
+setFavourite(handstand, 'dev', true)
+suggest('kari', { kind: 'innsalg', title: 'Lede allsangen under desserten', description: 'Minst to vers, og alle må synge med.' })
+suggest('ola', { kind: 'utkjop', title: 'Kjøpsmannen serverer vinneren resten av kvelden', description: '' })

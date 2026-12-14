@@ -134,6 +134,30 @@ db.exec(`
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS auction_log_lot ON auction_log (lot_id, created_at);
+
+  -- Lots a member has starred, to hear when they start
+  CREATE TABLE IF NOT EXISTS auction_favourites (
+    lot_id     TEXT NOT NULL REFERENCES auction_lots (id) ON DELETE CASCADE,
+    username   TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (lot_id, username)
+  );
+  CREATE INDEX IF NOT EXISTS auction_favourites_member ON auction_favourites (username);
+
+  -- Ideas for challenges members send the kjøpsmann. used: made into a lot (lot_id).
+  CREATE TABLE IF NOT EXISTS auction_suggestions (
+    id          TEXT PRIMARY KEY,
+    username    TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK (kind IN ('innsalg', 'utkjop')),
+    title       TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'used', 'dismissed')),
+    lot_id      TEXT,
+    handled_by  TEXT,
+    handled_at  TEXT,
+    created_at  TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS auction_suggestions_status ON auction_suggestions (status, created_at);
 `)
 
 export interface AuctionRow {
@@ -451,7 +475,7 @@ export interface LotInput {
 }
 
 // What a lot of this kind needs, whatever was sent
-function checkLot(window: WindowRow, input: LotInput) {
+export function checkLot(window: WindowRow, input: LotInput) {
   if (window.kind === 'innsalg' && input.kind !== 'innsalg') throw bad('Et innsalg har bare utfordringer for den som byr lavest')
   if (window.kind === 'utkjop' && input.kind === 'innsalg') throw bad('Velg hva slags utkjøp det er')
   if (input.kind === 'innsalg' && input.startPrice === null) throw bad('Sett hva utfordringen betaler på det meste')
@@ -836,4 +860,103 @@ export function reverseLot(lotId: string, by: string) {
     log(lotId, 'reverse', by, { status: lot.status })
     touch(auctionOfLot(lot))
   })
+}
+
+// --- Favourites ---
+
+export function setFavourite(lotId: string, username: string, on: boolean) {
+  requireLot(lotId)
+  if (on) {
+    db.prepare('INSERT OR IGNORE INTO auction_favourites (lot_id, username, created_at) VALUES (?, ?, ?)').run(lotId, username, now())
+  } else {
+    db.prepare('DELETE FROM auction_favourites WHERE lot_id = ? AND username = ?').run(lotId, username)
+  }
+}
+
+export const favouritesOf = (username: string) =>
+  new Set((db.prepare('SELECT lot_id FROM auction_favourites WHERE username = ?').all(username) as { lot_id: string }[]).map(row => row.lot_id))
+
+export const favouriteCounts = () =>
+  new Map(
+    (db.prepare('SELECT lot_id, COUNT(*) AS n FROM auction_favourites GROUP BY lot_id').all() as { lot_id: string; n: number }[]).map(row => [
+      row.lot_id,
+      row.n,
+    ]),
+  )
+
+export const starredBy = (lotId: string) =>
+  (db.prepare('SELECT username FROM auction_favourites WHERE lot_id = ?').all(lotId) as { username: string }[]).map(row => row.username)
+
+// --- Suggestions ---
+
+export interface SuggestionRow {
+  id: string
+  username: string
+  kind: WindowKind
+  title: string
+  description: string
+  status: 'new' | 'used' | 'dismissed'
+  lot_id: string | null
+  handled_by: string | null
+  handled_at: string | null
+  created_at: string
+}
+
+// So one member can't fill the kjøpsmann's list
+export const MAX_OPEN_SUGGESTIONS = 20
+
+export function suggest(username: string, input: { kind: WindowKind; title: string; description: string }) {
+  const { open } = db
+    .prepare("SELECT COUNT(*) AS open FROM auction_suggestions WHERE username = ? AND status = 'new'")
+    .get(username) as { open: number }
+  if (open >= MAX_OPEN_SUGGESTIONS) throw conflict(`Du har ${MAX_OPEN_SUGGESTIONS} forslag som venter. Vent til kjøpsmannen har sett på dem.`)
+  const id = randomUUID()
+  db.prepare('INSERT INTO auction_suggestions (id, username, kind, title, description, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
+    id,
+    username,
+    input.kind,
+    input.title,
+    input.description,
+    now(),
+  )
+  return id
+}
+
+export const suggestionRow = (id: string) => db.prepare('SELECT * FROM auction_suggestions WHERE id = ?').get(id) as SuggestionRow | undefined
+
+// For the kjøpsmann: everything waiting, and the last ones handled. For a member: their own.
+export function listSuggestions(username: string | null) {
+  if (username) {
+    return db.prepare('SELECT * FROM auction_suggestions WHERE username = ? ORDER BY created_at DESC').all(username) as unknown as SuggestionRow[]
+  }
+  return db
+    .prepare(
+      `SELECT * FROM auction_suggestions WHERE status = 'new'
+       UNION ALL SELECT * FROM (SELECT * FROM auction_suggestions WHERE status != 'new' ORDER BY handled_at DESC LIMIT 30)
+       ORDER BY created_at DESC`,
+    )
+    .all() as unknown as SuggestionRow[]
+}
+
+export const newSuggestions = () =>
+  (db.prepare("SELECT COUNT(*) AS n FROM auction_suggestions WHERE status = 'new'").get() as { n: number }).n
+
+export function handleSuggestion(id: string, status: 'used' | 'dismissed' | 'new', by: string, lotId: string | null = null) {
+  const row = suggestionRow(id)
+  if (!row) throw notFound('Finner ikke forslaget')
+  db.prepare('UPDATE auction_suggestions SET status = ?, lot_id = ?, handled_by = ?, handled_at = ? WHERE id = ?').run(
+    status,
+    lotId,
+    status === 'new' ? null : by,
+    status === 'new' ? null : now(),
+    id,
+  )
+}
+
+// A member takes back a suggestion the kjøpsmann hasn't handled
+export function withdrawSuggestion(id: string, username: string) {
+  const row = suggestionRow(id)
+  if (!row || row.username !== username) throw notFound('Finner ikke forslaget')
+  if (row.status !== 'new') throw conflict('Kjøpsmannen har allerede sett på forslaget')
+  db.prepare('DELETE FROM auction_suggestions WHERE id = ?').run(id)
 }

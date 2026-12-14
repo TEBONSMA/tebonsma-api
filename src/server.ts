@@ -3,6 +3,7 @@ import { Hono, type Context } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { cors } from 'hono/cors'
 import { HTTPException } from 'hono/http-exception'
+import { startNewLotsCheck } from './auctionNews.ts'
 import { auctionRoutes } from './auctionRoutes.ts'
 import { requireCaller, type Env } from './auth.ts'
 import { betRoutes } from './betRoutes.ts'
@@ -199,6 +200,9 @@ if (!trial) startNewMarketsCheck()
 
 // Every five minutes, a push to the papers' readers about articles that have come out since
 if (!trial) startNewArticlesCheck()
+
+// Every five minutes, a push to the auction's members about lots that have been published since
+if (!trial) startNewLotsCheck()
 
 // Once, when Sponsorjakten and Fyllekjøring come out: a push about them and the rounds on the house
 if (!trial) announceLaunch()
