@@ -507,7 +507,7 @@ betRoutes.get('/bet/casino/fyllekjoring/:id/landing', async c => {
   const flight = await waitForLanding(viewer, id(c))
   return c.json({ flight, account: await getAccount(viewer) })
 })
-betRoutes.get('/bet/ledger', c => c.json(listLedger(viewerOf(c))))
+betRoutes.get('/bet/ledger', async c => c.json(await listLedger(viewerOf(c))))
 // Everything played and decided on TebBet, the newest first: ?before=<next> for older, ?kind= one
 // or more of slip, result, ticket, spin and hand, comma-separated
 betRoutes.get('/bet/activity', async c => {

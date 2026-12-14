@@ -108,7 +108,8 @@ const SELECTION_COLUMNS = `
 // kept equal to what it should pay as markets are decided or reopened. casino-stake and
 // casino-payout: what a game of luck (src/flaks.ts) took and paid, with the game and what
 // happened in it. auction-*: what the auction at auksjon.tebonsma.no (src/auction.ts) reserved,
-// gave back, paid, fined and corrected, with the lot (lot_id).
+// gave back, paid, fined and corrected, with the lot (lot_id). transfer-out and transfer-in: coins
+// a member sent another in Tipps (src/tipps.ts), with what was sent (transfer_id).
 const LEDGER_KINDS = [
   'start',
   'allowance',
@@ -123,6 +124,8 @@ const LEDGER_KINDS = [
   'auction-payout',
   'auction-fine',
   'auction-correction',
+  'transfer-out',
+  'transfer-in',
 ]
 const LEDGER_COLUMNS = `
     id         TEXT PRIMARY KEY,
@@ -134,7 +137,8 @@ const LEDGER_COLUMNS = `
     game       TEXT,
     detail     TEXT,
     created_at TEXT NOT NULL,
-    lot_id     TEXT
+    lot_id     TEXT,
+    transfer_id TEXT
 `
 const LEDGER_INDEXES = `
   CREATE INDEX IF NOT EXISTS bet_ledger_member ON bet_ledger (username, created_at);
@@ -287,6 +291,9 @@ if (!tableSql('bet_ledger').includes('casino-stake')) rebuild('bet_ledger', LEDG
 // And the auction, with its kinds of rows and the lot each one is about
 if (!tableSql('bet_ledger').includes('auction-hold')) rebuild('bet_ledger', LEDGER_COLUMNS, LEDGER_INDEXES)
 db.exec('CREATE INDEX IF NOT EXISTS bet_ledger_lot ON bet_ledger (lot_id)')
+// And Tipps, with what each transfer was
+if (!tableSql('bet_ledger').includes('transfer-in')) rebuild('bet_ledger', LEDGER_COLUMNS, LEDGER_INDEXES)
+db.exec('CREATE INDEX IF NOT EXISTS bet_ledger_transfer ON bet_ledger (transfer_id)')
 
 // Which outcomes came true used to be only the market's winner_id
 const outcomeColumns = db.prepare('PRAGMA table_info(bet_outcomes)').all() as { name: string }[]
@@ -1729,10 +1736,10 @@ export const listSlips = (viewer: Viewer, settled: boolean) => slipsOf(viewer.us
 // --- Ledger and leaderboard ---
 
 // The latest movements on the member's account, newest first, with the balance after each
-export function listLedger(viewer: Viewer) {
+export async function listLedger(viewer: Viewer) {
   const rows = db
     .prepare(
-      `SELECT id, amount, kind, slip_id, period, game, detail, created_at, lot_id FROM bet_ledger WHERE username = ?
+      `SELECT id, amount, kind, slip_id, period, game, detail, created_at, lot_id, transfer_id FROM bet_ledger WHERE username = ?
        ORDER BY created_at DESC, rowid DESC LIMIT ?`,
     )
     .all(viewer.username, LEDGER_SHOWN) as {
@@ -1745,6 +1752,7 @@ export function listLedger(viewer: Viewer) {
     detail: string | null
     created_at: string
     lot_id: string | null
+    transfer_id: string | null
   }[]
   const slipIds = [...new Set(rows.flatMap(row => (row.slip_id ? [row.slip_id] : [])))]
   const legs = legsOf(slipIds)
@@ -1760,6 +1768,22 @@ export function listLedger(viewer: Viewer) {
             .all(...lotIds) as { id: string; number: number; title: string; kind: string; status: string }[]
         ).map(lot => [lot.id, lot]),
   )
+
+  // What was sent in Tipps (src/tipps.ts), and to or from whom
+  const transferIds = [...new Set(rows.flatMap(row => (row.transfer_id ? [row.transfer_id] : [])))]
+  const transfers = new Map(
+    transferIds.length === 0
+      ? []
+      : (
+          db
+            .prepare(`SELECT id, from_user, to_user, text FROM tipps_items WHERE id IN (${transferIds.map(() => '?').join(', ')})`)
+            .all(...transferIds) as { id: string; from_user: string; to_user: string; text: string }[]
+        ).map(item => [item.id, item]),
+  )
+  const others = new Map(
+    [...transfers.values()].map(item => [item.id, item.from_user === viewer.username ? item.to_user : item.from_user]),
+  )
+  const people = await getMembers(others.values())
 
   let balance = balanceOf(viewer.username)
   return rows.map(row => {
@@ -1793,6 +1817,14 @@ export function listLedger(viewer: Viewer) {
             kind: lots.get(row.lot_id)?.kind ?? null,
             status: lots.get(row.lot_id)?.status ?? null,
             reopened: row.detail === 'reopened',
+          }
+        : null,
+      // Or coins sent in Tipps: to or from whom, and the message with them
+      transfer: row.transfer_id
+        ? {
+            id: row.transfer_id,
+            counterpart: people.get(others.get(row.transfer_id) ?? '') ?? null,
+            message: transfers.get(row.transfer_id)?.text || null,
           }
         : null,
     }
