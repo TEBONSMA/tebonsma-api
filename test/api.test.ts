@@ -122,6 +122,7 @@ before(async () => {
       BOTS: 'off',
       NEW_MARKETS_CHECK_SECONDS: '1',
       NEW_ARTICLES_CHECK_SECONDS: '1',
+      NEW_LOTS_CHECK_SECONDS: '1',
       // Fyllekjøring's multiplier climbs 50 times as fast: 250x in about a second
       CRASH_SPEED: '50',
       // The bot's Claude is the stand-in above, and its markets may close within seconds
@@ -1981,5 +1982,129 @@ describe('the auction', () => {
       [['Innsalg', 1, 0, false], ['Utkjøp', 2, 0, false]],
       'drafts are left out',
     )
+  })
+})
+
+describe('the auction, more', () => {
+  const pushedTo = (name: string) => pushes.filter(push => push.endpoint.endsWith(`/${name}`))
+  let ids: Record<string, string> = {}
+  let auctionId = ''
+  let innsalgId = ''
+  let utkjopId = ''
+  let eventId = ''
+  const lotsIn = async (windowId: string) =>
+    (await call('GET', '/auksjon', 'kare')).data.auctions.flatMap((a: any) => a.windows).find((w: any) => w.id === windowId).lots
+
+  it('belongs to an event, which shows it to members', async () => {
+    const event = await call('POST', '/feed/posts', 'admin', {
+      body: 'Julebord',
+      visibility: 'members',
+      attachmentIds: [],
+      event: { title: 'Julebord', location: 'Huset', startsAt: '2030-12-19T17:00:00.000Z', endsAt: '2030-12-19T23:00:00.000Z' },
+    })
+    eventId = event.data.id
+    const made = await call('POST', '/auksjon/auctions', 'kare', { title: 'Julebord 2030', eventId })
+    assert.equal(made.status, 201, JSON.stringify(made.data))
+    auctionId = made.data.id
+    innsalgId = (await call('POST', `/auksjon/auctions/${auctionId}/windows`, 'kare', { kind: 'innsalg', title: 'Innsalg', startsAt: null })).data.id
+    utkjopId = (await call('POST', `/auksjon/auctions/${auctionId}/windows`, 'kare', { kind: 'utkjop', title: 'Utkjøp', startsAt: null })).data.id
+    const members = await call('GET', '/auksjon/members', 'kare')
+    ids = Object.fromEntries(members.data.map((m: any) => [m.name, m.id]))
+
+    const post = await call('GET', `/feed/posts/${eventId}`, 'dev')
+    assert.deepEqual(post.data.event.auctions, [{ id: auctionId, title: 'Julebord 2030' }])
+  })
+
+  it('imports lots as JSON, all or none, with members by name', async () => {
+    const bad = await call('POST', `/auksjon/windows/${innsalgId}/import`, 'kare', {
+      lots: [{ title: 'Holde tale', startPrice: 100 }, { title: 'Synge', startPrice: 50, excluded: ['Ingen Slik'] }],
+    })
+    assert.equal(bad.status, 400)
+    assert.equal(bad.data.error, 'Objekt 2: fant ikke medlemmet «Ingen Slik»')
+    assert.equal((await lotsIn(innsalgId)).length, 0, 'none went in')
+    assert.equal((await call('POST', `/auksjon/windows/${innsalgId}/import`, 'kare', { lots: [{ title: 'Uten pris' }] })).data.error,
+      'Objekt 1: Sett hva utfordringen betaler på det meste')
+    assert.equal((await call('POST', `/auksjon/windows/${innsalgId}/import`, 'dev', { lots: [{ title: 'A', startPrice: 1 }] })).status, 403)
+
+    const done = await call('POST', `/auksjon/windows/${innsalgId}/import`, 'kare', {
+      publishAt: new Date().toISOString(),
+      lots: [
+        { title: 'Holde tale', startPrice: 100 },
+        { title: 'Synge', startPrice: 50, step: 5, excluded: ['kari nordmann'] },
+      ],
+    })
+    assert.equal(done.status, 201, JSON.stringify(done.data))
+    assert.equal(done.data.created, 2)
+    const lots = await lotsIn(innsalgId)
+    assert.deepEqual(lots.map((l: any) => [l.title, l.startPrice, l.step]), [['Holde tale', 100, 10], ['Synge', 50, 5]])
+    assert.equal((await call('GET', `/auksjon/lots/${lots[1].id}`, 'kari')).data.excludedMe, true)
+
+    const utkjop = await call('POST', `/auksjon/windows/${utkjopId}/import`, 'kare', {
+      lots: [{ kind: 'navngitt', title: 'Ola synger', target: 'Ola Nordmann', minPrice: 200 }, { kind: 'premie', title: 'Dessert først' }],
+    })
+    assert.equal(utkjop.status, 201, JSON.stringify(utkjop.data))
+    const drafts = await lotsIn(utkjopId)
+    assert.equal(drafts[0].target.name, 'Ola Nordmann')
+    assert.equal(drafts[0].publishAt, null, 'drafts unless a publish time is given')
+  })
+
+  it('tells members about lots that have been published', async () => {
+    const told = await until(async () => pushedTo('ola-auksjon').filter(p => p.tag === 'new-lots'), list => list.length > 0, 5)
+    assert.equal(told.at(-1)!.title, '2 nye objekter i Julebord 2030')
+    assert.equal(told.at(-1)!.body, 'Holde tale · Synge')
+    const kari = await until(async () => pushedTo('kari-auksjon').filter(p => p.tag === 'new-lots'), list => list.length > 0, 5)
+    assert.equal(kari.at(-1)!.title, 'Nytt innsalg i Julebord 2030', 'not the lot she is kept out of')
+    assert.equal(kari.at(-1)!.body, 'Holde tale')
+  })
+
+  it('lets members star lots, and tells them when one starts', async () => {
+    const [first, second] = await lotsIn(innsalgId)
+    const starred = await call('PUT', `/auksjon/lots/${second.id}/favourite`, 'dev')
+    assert.equal(starred.data.favourite, true)
+    assert.equal(starred.data.favourites, 1)
+    const forKari = await call('GET', `/auksjon/lots/${second.id}`, 'kari')
+    assert.deepEqual([forKari.data.favourite, forKari.data.favourites], [false, 1])
+    assert.deepEqual((await call('GET', '/auksjon/me', 'dev')).data.favourites.map((l: any) => l.id), [second.id])
+
+    // The first lot of the window: everyone hears about the window, not about favourites
+    await call('POST', `/auksjon/lots/${first.id}/start`, 'kare')
+    await call('POST', `/auksjon/lots/${first.id}/unsold`, 'kare')
+    await call('POST', `/auksjon/lots/${second.id}/start`, 'kare')
+    const pushed = await until(async () => pushedTo('dev-auksjon'), list => list.some(p => p.title === 'Favoritten din er i gang'), 5)
+    assert.ok(pushed.some(p => p.title === 'Favoritten din er i gang' && p.body === '«Synge» er under hammeren nå.'))
+    assert.ok(!pushedTo('ola-auksjon').some(p => p.title === 'Favoritten din er i gang'), 'only to those who starred it')
+    await call('POST', `/auksjon/lots/${second.id}/unsold`, 'kare')
+
+    const unstarred = await call('DELETE', `/auksjon/lots/${second.id}/favourite`, 'dev')
+    assert.deepEqual([unstarred.data.favourite, unstarred.data.favourites], [false, 0])
+  })
+
+  it('takes suggestions from members, which the kjøpsmann can make into lots', async () => {
+    const sent = await call('POST', '/auksjon/suggestions', 'dev', { kind: 'innsalg', title: 'Danse på bordet', description: 'Et helt refreng' })
+    assert.equal(sent.status, 201, JSON.stringify(sent.data))
+    assert.equal(sent.data.status, 'new')
+    assert.equal((await call('GET', '/auksjon/suggestions', 'dev')).data.length, 1)
+    assert.equal((await call('GET', '/auksjon/suggestions', 'kari')).data.length, 0, 'members see only their own')
+    const all = (await call('GET', '/auksjon/suggestions', 'kare')).data
+    assert.equal(all.find((x: any) => x.id === sent.data.id).member.name, 'Dev Bruker')
+    assert.ok((await call('GET', '/auksjon', 'kare')).data.suggestions >= 1)
+    assert.equal((await call('GET', '/auksjon', 'dev')).data.suggestions, 0)
+    assert.equal((await call('POST', `/auksjon/suggestions/${sent.data.id}/dismiss`, 'dev')).status, 403)
+
+    const lot = await call('POST', `/auksjon/windows/${innsalgId}/lots`, 'kare', {
+      title: 'Danse på bordet',
+      startPrice: 80,
+      suggestionId: sent.data.id,
+    })
+    assert.equal(lot.status, 201)
+    const used = (await call('GET', '/auksjon/suggestions', 'dev')).data[0]
+    assert.deepEqual([used.status, used.lotId], ['used', lot.data.id])
+    assert.equal((await call('DELETE', `/auksjon/suggestions/${sent.data.id}`, 'dev')).status, 409, 'too late to take it back')
+
+    const another = await call('POST', '/auksjon/suggestions', 'dev', { kind: 'utkjop', title: 'Bli servert av kjøpsmannen' })
+    assert.equal((await call('POST', `/auksjon/suggestions/${another.data.id}/dismiss`, 'kare')).status, 200)
+    assert.equal((await call('POST', `/auksjon/suggestions/${another.data.id}/restore`, 'kare')).status, 200)
+    assert.equal((await call('DELETE', `/auksjon/suggestions/${another.data.id}`, 'dev')).status, 200)
+    assert.equal((await call('GET', '/auksjon/suggestions', 'dev')).data.length, 1)
   })
 })
